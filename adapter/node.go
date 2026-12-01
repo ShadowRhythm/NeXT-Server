@@ -21,6 +21,7 @@ const (
 	NodeTypeNaive           NodeType = 6
 	NodeTypeVMess           NodeType = 11
 	NodeTypeTrojan          NodeType = 14
+	NodeTypeVLESS           NodeType = 15
 )
 
 var nameByNodeType = map[NodeType]string{
@@ -32,6 +33,7 @@ var nameByNodeType = map[NodeType]string{
 	NodeTypeNaive:           "naive",
 	NodeTypeVMess:           "vmess",
 	NodeTypeTrojan:          "trojan",
+	NodeTypeVLESS:           "vless",
 }
 
 func (t NodeType) String() string {
@@ -60,6 +62,11 @@ type NodeConfig struct {
 	TUIC        TUICConfig
 	Hysteria2   Hysteria2Config
 	AnyTLS      AnyTLSConfig
+	VLESS       VLESSConfig
+}
+
+type VLESSConfig struct {
+	Flow string
 }
 
 type ShadowsocksConfig struct {

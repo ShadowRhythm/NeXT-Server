@@ -3,22 +3,27 @@ package nextserver_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	nextserver "github.com/The-NeXT-Project/NeXT-Server"
+	nextconstant "github.com/The-NeXT-Project/NeXT-Server/constant"
 	"github.com/The-NeXT-Project/NeXT-Server/option"
 
 	box "github.com/sagernet/sing-box"
@@ -529,6 +534,21 @@ var protocolCases = []protocolCase{
 			return map[string]any{"type": "anytls", "server": "127.0.0.1", "server_port": port, "password": userPassword, "tls": insecureTLS()}
 		},
 	},
+	{
+		name: "vless-xtls-vision",
+		sort: 15,
+		custom: func(port int) map[string]any {
+			return map[string]any{"offset_port_node": port, "host": "node.example.com", "security": "tls", "flow": "xtls-rprx-vision"}
+		},
+		outbound: func(port int) map[string]any {
+			tlsOptions := insecureTLS()
+			if slices.Contains(nextconstant.BuildTags(), "with_utls") {
+				tlsOptions["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
+			}
+			return map[string]any{"type": "vless", "server": "127.0.0.1", "server_port": port, "uuid": userUUID,
+				"flow": "xtls-rprx-vision", "packet_encoding": "xudp", "tls": tlsOptions}
+		},
+	},
 }
 
 func TestProtocols(t *testing.T) {
@@ -852,4 +872,85 @@ func TestProxyProtocol(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestVLESSRealityVision(t *testing.T) {
+	if !slices.Contains(nextconstant.BuildTags(), "with_utls") {
+		t.Skip("built without with_utls")
+	}
+	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privEncoded := base64.RawURLEncoding.EncodeToString(privateKey.Bytes())
+	pubEncoded := base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes())
+	shortID := "6ba85179e30d4fc2"
+
+	tcpEcho, udpEcho := startEcho(t)
+	fallbackServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	fallbackServer.Config.ErrorLog = stdlog.New(io.Discard, "", 0)
+	fallbackServer.StartTLS()
+	t.Cleanup(fallbackServer.Close)
+	fallbackURL, err := url.Parse(fallbackServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackPort, err := strconv.Atoi(fallbackURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := freePort(t)
+	_, panelServer := newFakePanel(t, 15, map[string]any{
+		"offset_port_node": port,
+		"host":             "reality.example.com",
+		"security":         "reality",
+		"flow":             "xtls-rprx-vision",
+	}, testUsers())
+
+	startNextServer(t, panelServer.URL, func(options *option.ServerOptions) {
+		options.TLS = &option.InboundTLSOptions{
+			InboundTLSOptions: boxOption.InboundTLSOptions{
+				ServerName: "reality.example.com",
+				Reality: &boxOption.InboundRealityOptions{
+					Enabled:    true,
+					PrivateKey: privEncoded,
+					ShortID:    []string{shortID},
+					Handshake: boxOption.InboundRealityHandshakeOptions{
+						ServerOptions: boxOption.ServerOptions{
+							Server:     "127.0.0.1",
+							ServerPort: uint16(fallbackPort),
+						},
+					},
+				},
+			},
+		}
+	})
+
+	dialer := startClient(t, map[string]any{
+		"type":            "vless",
+		"server":          "127.0.0.1",
+		"server_port":     port,
+		"uuid":            userUUID,
+		"flow":            "xtls-rprx-vision",
+		"packet_encoding": "xudp",
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": "reality.example.com",
+			"utls": map[string]any{
+				"enabled":     true,
+				"fingerprint": "chrome",
+			},
+			"reality": map[string]any{
+				"enabled":    true,
+				"public_key": pubEncoded,
+				"short_id":   shortID,
+			},
+		},
+	})
+
+	echoTCP(t, dialer, M.ParseSocksaddrHostPort("localhost", uint16(tcpEcho)), 256*1024)
+	echoUDP(t, dialer, M.ParseSocksaddrHostPort("127.0.0.1", uint16(udpEcho)))
 }

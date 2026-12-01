@@ -35,12 +35,14 @@ type customConfig struct {
 	OffsetPortNode Number `json:"offset_port_node"`
 	OffsetPortUser Number `json:"offset_port_user"`
 	Host           string `json:"host"`
+	SNI            string `json:"sni"`
 
 	Method    string `json:"method"`
 	ServerKey string `json:"server_key"`
 
 	Network     string `json:"network"`
 	Security    string `json:"security"`
+	Flow        string `json:"flow"`
 	Path        string `json:"path"`
 	ServiceName string `json:"servicename"`
 	Header      struct {
@@ -94,7 +96,11 @@ func (c *Client) parseNodeConfig(info nodeInfo) (*adapter.NodeConfig, error) {
 	config.ListenPort = uint16(port)
 
 	serverName := custom.Host
-	if serverName == "" && M.IsDomainName(info.Server) {
+	if serverName == "" {
+		serverName = custom.SNI
+	}
+	localReality := c.localTLS != nil && c.localTLS.Reality != nil && c.localTLS.Reality.Enabled
+	if serverName == "" && !localReality && M.IsDomainName(info.Server) {
 		serverName = info.Server
 	}
 	var err error
@@ -138,6 +144,25 @@ func (c *Client) parseNodeConfig(info nodeInfo) (*adapter.NodeConfig, error) {
 	case adapter.NodeTypeTrojan:
 		config.TLS, err = c.buildTLS(serverName, nil)
 		config.Transport = buildTransport(custom)
+	case adapter.NodeTypeVLESS:
+		config.VLESS.Flow = custom.Flow
+		config.Transport = buildTransport(custom)
+		if config.VLESS.Flow == "xtls-rprx-vision" && config.Transport != nil {
+			return nil, E.New("vless: xtls-rprx-vision cannot be used with transport ", config.Transport.Type)
+		}
+		switch {
+		case custom.Security == "reality":
+			if !localReality {
+				return nil, E.New("vless: security=reality requires tls.reality to be enabled in server configuration")
+			}
+			config.TLS, err = c.buildTLS(serverName, nil)
+		case custom.Security == "tls" && config.VLESS.Flow == "" && !localReality:
+			if !c.isTLSDisabled() {
+				config.TLS, err = c.buildTLS(serverName, nil)
+			}
+		case custom.Security == "tls" || config.VLESS.Flow != "" || localReality:
+			config.TLS, err = c.buildTLS(serverName, nil)
+		}
 	default:
 		return nil, E.New("unsupported node type: ", nodeType)
 	}
@@ -164,6 +189,9 @@ func (c *Client) buildTLS(serverName string, alpn []string) (*boxOption.InboundT
 	options.Enabled = true
 	if options.ServerName == "" {
 		options.ServerName = serverName
+	}
+	if options.ServerName == "" && options.Reality != nil && options.Reality.Enabled {
+		options.ServerName = options.Reality.Handshake.Server
 	}
 	if len(options.ALPN) == 0 {
 		options.ALPN = alpn
