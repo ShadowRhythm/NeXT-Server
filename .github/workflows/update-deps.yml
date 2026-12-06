@@ -1,0 +1,82 @@
+name: Update Dependencies
+
+on:
+  schedule:
+    # Twice a week (Monday & Thursday at 02:00 UTC / 10:00 CST)
+    - cron: '0 2 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-deps
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Update & Verify Dependencies
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: 0
+      GOOS: linux
+      TAGS: with_acme,with_utls,with_quic
+      ALL_TAGS: with_acme,with_utls,with_quic,with_sentry,with_pprof
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v7
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Update dependencies
+        id: update
+        run: python3 .github/scripts/update-deps.py
+
+      - name: Verify (vet, test, build)
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          test -s cmd/next-server/default.pgo || { echo "::error::cmd/next-server/default.pgo is missing"; exit 1; }
+          go vet -tags "$TAGS" ./...
+          go vet -tags "$ALL_TAGS" ./...
+          go test -tags "$TAGS" -timeout 300s ./...
+          go test -tags "$ALL_TAGS" -timeout 300s ./...
+          GOARCH=amd64 go build -v -trimpath -tags "$TAGS" -o /tmp/next-server-amd64 ./cmd/next-server
+          GOARCH=arm64 go build -v -trimpath -tags "$TAGS" -o /tmp/next-server-arm64 ./cmd/next-server
+          GOARCH=riscv64 go build -v -trimpath -tags "$TAGS" -o /tmp/next-server-riscv64 ./cmd/next-server
+
+      - name: Commit and push to dev and main
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          ORIGIN_DEV=$(git rev-parse origin/dev)
+          ORIGIN_MAIN=$(git rev-parse origin/main 2>/dev/null || true)
+
+          git add go.mod go.sum
+          git commit -m "${{ steps.update.outputs.commit_msg }}"
+          git push origin dev
+
+          if [ -n "$ORIGIN_MAIN" ] && [ "$ORIGIN_DEV" = "$ORIGIN_MAIN" ]; then
+            git checkout main
+            git merge --ff-only dev
+            git push origin main
+          elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+            git checkout main
+            python3 .github/scripts/update-deps.py
+            if ! git diff --quiet go.mod go.sum; then
+              go vet -tags "$TAGS" ./...
+              go vet -tags "$ALL_TAGS" ./...
+              go test -tags "$TAGS" -timeout 300s ./...
+              git add go.mod go.sum
+              git commit -m "${{ steps.update.outputs.commit_msg }}"
+              git push origin main
+            fi
+          fi
