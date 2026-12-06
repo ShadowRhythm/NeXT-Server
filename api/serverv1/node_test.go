@@ -113,6 +113,44 @@ func TestParseNodeConfig(t *testing.T) {
 			t.Errorf("%+v", config.Hysteria2)
 		}
 	})
+	t.Run("vless xtls vision", func(t *testing.T) {
+		config, err := parse(t, client, `{"sort":15,"server":"node.example.com","custom_config":{"offset_port_node":443,"security":"tls","flow":"xtls-rprx-vision","host":"sni.example.com"}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if config.Type != adapter.NodeTypeVLESS || config.VLESS.Flow != "xtls-rprx-vision" || config.TLS == nil || config.TLS.ServerName != "sni.example.com" || config.Transport != nil {
+			t.Errorf("unexpected vless vision config: %+v %+v", config, config.TLS)
+		}
+	})
+	t.Run("vless vision rejects transport", func(t *testing.T) {
+		if _, err := parse(t, client, `{"sort":15,"server":"node.example.com","custom_config":{"security":"tls","flow":"xtls-rprx-vision","network":"ws","path":"/ws"}}`); err == nil {
+			t.Fatal("expected error for vless vision with ws transport")
+		}
+	})
+	t.Run("vless reality requires local reality config", func(t *testing.T) {
+		if _, err := parse(t, client, `{"sort":15,"server":"node.example.com","custom_config":{"security":"reality","flow":"xtls-rprx-vision","host":"www.microsoft.com"}}`); err == nil {
+			t.Fatal("expected error when security=reality without local tls.reality")
+		}
+		clientWithReality := &Client{localTLS: &option.InboundTLSOptions{
+			InboundTLSOptions: boxOption.InboundTLSOptions{
+				Reality: &boxOption.InboundRealityOptions{
+					Enabled:    true,
+					PrivateKey: "private-key",
+					ShortID:    []string{"1234"},
+					Handshake: boxOption.InboundRealityHandshakeOptions{
+						ServerOptions: boxOption.ServerOptions{Server: "www.microsoft.com", ServerPort: 443},
+					},
+				},
+			},
+		}}
+		config, err := parse(t, clientWithReality, `{"sort":15,"server":"node.example.com","custom_config":{"security":"reality","flow":"xtls-rprx-vision"}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if config.TLS == nil || config.TLS.Reality == nil || !config.TLS.Reality.Enabled || config.TLS.Insecure || config.TLS.ServerName != "www.microsoft.com" {
+			t.Errorf("unexpected vless reality tls config: %+v", config.TLS)
+		}
+	})
 	t.Run("unsupported types", func(t *testing.T) {
 		for _, sort := range []string{"3", "6", "0", "99"} {
 			if _, err := parse(t, client, `{"sort":`+sort+`,"custom_config":{}}`); err == nil {

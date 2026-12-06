@@ -8,6 +8,7 @@ import (
 	"github.com/The-NeXT-Project/NeXT-Server/proxy/shadowsocks"
 	"github.com/The-NeXT-Project/NeXT-Server/proxy/trojan"
 	"github.com/The-NeXT-Project/NeXT-Server/proxy/tuic"
+	"github.com/The-NeXT-Project/NeXT-Server/proxy/vless"
 	"github.com/The-NeXT-Project/NeXT-Server/proxy/vmess"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -27,6 +28,8 @@ func New(options inbound.NodeOptions) (adapter.NodeServer, error) {
 		return vmess.New(options)
 	case adapter.NodeTypeTrojan:
 		return trojan.New(options)
+	case adapter.NodeTypeVLESS:
+		return vless.New(options)
 	default:
 		return nil, E.New("unsupported node type: ", options.Config.Type)
 	}
