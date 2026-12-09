@@ -41,6 +41,7 @@ type Server struct {
 	api      adapter.APIClient
 
 	dialer        N.Dialer
+	userIPv6      *userIPv6Config
 	resolveDomain bool
 	connections   *route.ConnectionManager
 	users         *userTable
@@ -111,6 +112,26 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 	if !options.AllowPrivateDestinations {
 		server.local = &localAddresses{}
 		server.dialer = &privateFilterDialer{Dialer: server.dialer, passDomains: !server.resolveDomain, local: server.local}
+	}
+	userIPv6, err := parseUserIPv6Options(options)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	server.userIPv6 = userIPv6
+	if userIPv6 != nil {
+		if _, err = server.buildUserDialer(0); err != nil {
+			cancel()
+			return nil, err
+		}
+		server.users.makeDialer = func(userID int) N.Dialer {
+			userDialer, buildErr := server.buildUserDialer(userID)
+			if buildErr != nil {
+				logger.Error(buildErr)
+				return nil
+			}
+			return userDialer
+		}
 	}
 	server.traffic = &reportOutbox[adapter.UserTraffic]{
 		name:    "traffic",

@@ -67,6 +67,7 @@ type ServerOptions struct {
 
 	Dialer     *boxOption.DialerOptions `json:"dialer,omitempty"`
 	FrontProxy *FrontProxyOptions       `json:"front_proxy,omitempty"`
+	UserIPv6   *UserIPv6Options         `json:"user_ipv6,omitempty"`
 
 	// AllowPrivateDestinations lets users reach the node itself (any address
 	// of its interfaces) and the networks only it can reach: loopback,

@@ -69,10 +69,10 @@ func (s *Server) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 	conn = bufio.NewInt64CounterConn(conn, user.uploadCounters, user.downloadCounters)
 	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	stopIP := context.AfterFunc(ipCtx, func() { conn.Close() })
-	dialer := s.dialer
+	dialer := s.dialerForUser(user)
 	var watch *dialWatch
 	if s.abuse.watchesDials() {
-		watch = s.abuse.watchDial(s.dialer)
+		watch = s.abuse.watchDial(dialer)
 		dialer = watch
 	}
 	destination := metadata.Destination
@@ -137,7 +137,7 @@ func (s *Server) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	conn = bufio.NewInt64CounterPacketConn(conn, user.uploadCounters, nil, user.downloadCounters, nil)
 	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	stopIP := context.AfterFunc(ipCtx, func() { conn.Close() })
-	s.connections.NewPacketConnection(ctx, s.dialer, conn, metadata, func(err error) {
+	s.connections.NewPacketConnection(ctx, s.dialerForUser(user), conn, metadata, func(err error) {
 		stopIP()
 		stopUser()
 		done()
@@ -177,6 +177,13 @@ func (s *Server) logRefusal(ctx context.Context, user *userState, err error) {
 	} else {
 		s.logger.InfoContext(ctx, "[", user.id, "] ", err)
 	}
+}
+
+func (s *Server) dialerForUser(user *userState) N.Dialer {
+	if user != nil && user.dialer != nil {
+		return user.dialer
+	}
+	return s.dialer
 }
 
 func (s *Server) connectionUser(ctx context.Context) (*userState, error) {

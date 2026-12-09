@@ -13,6 +13,7 @@ import (
 	"github.com/The-NeXT-Project/NeXT-Server/constant"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 )
 
 var errIPLimitCooldown = E.New("ip limit cooldown")
@@ -39,6 +40,7 @@ type userState struct {
 	limiter    atomic.Pointer[limit.Limiter]
 	speedLimit atomic.Uint64
 	ipLimit    atomic.Int64
+	dialer     N.Dialer
 
 	access    sync.Mutex
 	ips       map[netip.Addr]*ipActivity
@@ -296,8 +298,9 @@ func (u *userState) activeConnections() int {
 // userTable maps panel user IDs to their state. Lookups are lock-free; updates
 // come only from the pull loop.
 type userTable struct {
-	ctx     context.Context
-	current atomic.Pointer[map[int]*userState]
+	ctx        context.Context
+	current    atomic.Pointer[map[int]*userState]
+	makeDialer func(userID int) N.Dialer
 
 	access sync.Mutex
 	// retired users are no longer served but may still have unreported
@@ -329,6 +332,9 @@ func (t *userTable) update(users []adapter.User, nodeSpeedLimit uint64) {
 		state := previous[user.ID]
 		if state == nil {
 			state = newUserState(t.ctx, user.ID)
+			if t.makeDialer != nil {
+				state.dialer = t.makeDialer(user.ID)
+			}
 		}
 		state.setSpeedLimit(effectiveLimit(nodeSpeedLimit, user.SpeedLimit))
 		state.setIPLimit(user.IPLimit)
