@@ -18,7 +18,7 @@ import (
 
 type userIPv6Config struct {
 	prefix netip.Prefix
-	salt   string
+	key    string
 }
 
 func parseUserIPv6Options(options option.ServerOptions) (*userIPv6Config, error) {
@@ -45,20 +45,16 @@ func parseUserIPv6Options(options option.ServerOptions) (*userIPv6Config, error)
 	if prefix.Bits() >= 128 {
 		return nil, E.New("user_ipv6: prefix length must be less than 128: ", prefix)
 	}
-	salt := options.UserIPv6.Salt
-	if salt == "" {
-		salt = options.Key
-	}
 	return &userIPv6Config{
 		prefix: prefix.Masked(),
-		salt:   salt,
+		key:    options.Key,
 	}, nil
 }
 
 // addressForUser deterministically maps a panel user ID and rotation epoch into
 // the configured IPv6 prefix using HMAC-SHA256.
 func (c *userIPv6Config) addressForUser(userID, epoch int) netip.Addr {
-	mac := hmac.New(sha256.New, []byte(c.salt))
+	mac := hmac.New(sha256.New, []byte(c.key))
 	var idBuf [64]byte
 	msg := strconv.AppendInt(idBuf[:0], int64(userID), 10)
 	if epoch != 0 {

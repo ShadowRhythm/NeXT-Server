@@ -29,8 +29,7 @@ func TestUserIPv6OptionsDecode(t *testing.T) {
 				"key": "node-key",
 				"user_ipv6": {
 					"enabled": true,
-					"prefix": "2a13:edc0:1:7:8000::/65",
-					"salt": "secret"
+					"prefix": "2a13:edc0:1:7:8000::/65"
 				}
 			}
 		]
@@ -45,7 +44,7 @@ func TestUserIPv6OptionsDecode(t *testing.T) {
 		t.Fatalf("expected omitted user_ipv6 to be nil, got %+v", opts.Servers[0].UserIPv6)
 	}
 	got := opts.Servers[1].UserIPv6
-	if got == nil || !got.Enabled || got.Prefix != "2a13:edc0:1:7:8000::/65" || got.Salt != "secret" {
+	if got == nil || !got.Enabled || got.Prefix != "2a13:edc0:1:7:8000::/65" {
 		t.Fatalf("unexpected decoded user_ipv6: %+v", got)
 	}
 }
@@ -131,7 +130,7 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 		})
 	}
 
-	// Unmasked prefix should be masked, and empty salt should default to Key.
+	// Unmasked prefix should be masked, and key should come from ServerOptions.Key.
 	valid := base
 	valid.UserIPv6 = &option.UserIPv6Options{Enabled: true, Prefix: "2a13:edc0:1:7:8000::1/65"}
 	cfg, err := parseUserIPv6Options(valid)
@@ -141,8 +140,8 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 	if cfg.prefix != netip.MustParsePrefix("2a13:edc0:1:7:8000::/65") {
 		t.Fatalf("expected masked prefix, got %v", cfg.prefix)
 	}
-	if cfg.salt != base.Key {
-		t.Fatalf("expected salt fallback to Key %q, got %q", base.Key, cfg.salt)
+	if cfg.key != base.Key {
+		t.Fatalf("expected key %q, got %q", base.Key, cfg.key)
 	}
 }
 
@@ -156,7 +155,7 @@ func TestDeriveUserIPv6(t *testing.T) {
 		"2001:db8::/127",
 	} {
 		prefix := netip.MustParsePrefix(prefixStr)
-		cfg := &userIPv6Config{prefix: prefix, salt: "test-salt"}
+		cfg := &userIPv6Config{prefix: prefix, key: "test-key"}
 		seen := make(map[netip.Addr]int)
 		for id := 1; id <= 50; id++ {
 			addr := cfg.addressForUser(id, 0)
@@ -180,9 +179,9 @@ func TestDeriveUserIPv6(t *testing.T) {
 			}
 		}
 
-		otherSalt := &userIPv6Config{prefix: prefix, salt: "other-salt"}
-		if cfg.addressForUser(1, 0) == otherSalt.addressForUser(1, 0) {
-			t.Fatalf("different salts produced identical address in %s", prefix)
+		otherKey := &userIPv6Config{prefix: prefix, key: "other-key"}
+		if cfg.addressForUser(1, 0) == otherKey.addressForUser(1, 0) {
+			t.Fatalf("different keys produced identical address in %s", prefix)
 		}
 	}
 }
@@ -190,7 +189,7 @@ func TestDeriveUserIPv6(t *testing.T) {
 func TestDeriveUserIPv6Vectors(t *testing.T) {
 	cases := []struct {
 		prefix string
-		salt   string
+		key    string
 		userID int
 		epoch  int
 		want   string
@@ -203,10 +202,10 @@ func TestDeriveUserIPv6Vectors(t *testing.T) {
 	for _, tc := range cases {
 		cfg := &userIPv6Config{
 			prefix: netip.MustParsePrefix(tc.prefix).Masked(),
-			salt:   tc.salt,
+			key:    tc.key,
 		}
 		if got := cfg.addressForUser(tc.userID, tc.epoch).String(); got != tc.want {
-			t.Fatalf("addressForUser(%s, %q, %d, %d) = %s, want %s", tc.prefix, tc.salt, tc.userID, tc.epoch, got, tc.want)
+			t.Fatalf("addressForUser(%s, %q, %d, %d) = %s, want %s", tc.prefix, tc.key, tc.userID, tc.epoch, got, tc.want)
 		}
 	}
 }
@@ -246,7 +245,6 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 		UserIPv6: &option.UserIPv6Options{
 			Enabled: true,
 			Prefix:  "2a13:edc0:1:7:8000::/65",
-			Salt:    "fixed-salt",
 		},
 	})
 	if err != nil {
