@@ -159,15 +159,18 @@ func TestDeriveUserIPv6(t *testing.T) {
 		cfg := &userIPv6Config{prefix: prefix, salt: "test-salt"}
 		seen := make(map[netip.Addr]int)
 		for id := 1; id <= 50; id++ {
-			addr := cfg.addressForUser(id)
+			addr := cfg.addressForUser(id, 0)
 			if !prefix.Contains(addr) {
 				t.Fatalf("prefix %s does not contain derived addr %s for user %d", prefix, addr, id)
 			}
 			if prefix.Bits() <= 126 && addr == prefix.Addr() {
 				t.Fatalf("prefix %s generated all-zero host address %s for user %d", prefix, addr, id)
 			}
-			if cfg.addressForUser(id) != addr {
-				t.Fatalf("addressForUser(%d) is not deterministic", id)
+			if cfg.addressForUser(id, 0) != addr {
+				t.Fatalf("addressForUser(%d, 0) is not deterministic", id)
+			}
+			if rotated := cfg.addressForUser(id, 1); !prefix.Contains(rotated) || (prefix.Bits() <= 96 && rotated == addr) {
+				t.Fatalf("epoch rotation failed for user %d in %s: base=%s rotated=%s", id, prefix, addr, rotated)
 			}
 			if prefix.Bits() <= 96 {
 				if prev, dup := seen[addr]; dup {
@@ -178,8 +181,32 @@ func TestDeriveUserIPv6(t *testing.T) {
 		}
 
 		otherSalt := &userIPv6Config{prefix: prefix, salt: "other-salt"}
-		if cfg.addressForUser(1) == otherSalt.addressForUser(1) {
+		if cfg.addressForUser(1, 0) == otherSalt.addressForUser(1, 0) {
 			t.Fatalf("different salts produced identical address in %s", prefix)
+		}
+	}
+}
+
+func TestDeriveUserIPv6Vectors(t *testing.T) {
+	cases := []struct {
+		prefix string
+		salt   string
+		userID int
+		epoch  int
+		want   string
+	}{
+		{"2a13:edc0:1:7:8000::/65", "node-key", 101, 0, "2a13:edc0:1:7:c431:35d3:a913:3944"},
+		{"2a13:edc0:1:7:8000::/65", "node-key", 101, 1, "2a13:edc0:1:7:e6d2:2138:8a51:ed09"},
+		{"2a13:edc0:1:7:8000::/65", "node-key", 101, 2, "2a13:edc0:1:7:c1c9:d008:1138:28b7"},
+		{"2a13:edc0:1:7::/64", "node-key", 1, 0, "2a13:edc0:1:7:a7e2:6524:ccde:b0de"},
+	}
+	for _, tc := range cases {
+		cfg := &userIPv6Config{
+			prefix: netip.MustParsePrefix(tc.prefix).Masked(),
+			salt:   tc.salt,
+		}
+		if got := cfg.addressForUser(tc.userID, tc.epoch).String(); got != tc.want {
+			t.Fatalf("addressForUser(%s, %q, %d, %d) = %s, want %s", tc.prefix, tc.salt, tc.userID, tc.epoch, got, tc.want)
 		}
 	}
 }
@@ -201,8 +228,11 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 		t.Fatalf("NewServer disabled: %v", err)
 	}
 	defer disabledSrv.Close()
+	if disabledSrv.userIPv6Prefix() != "" {
+		t.Fatalf("expected empty userIPv6Prefix when disabled, got %q", disabledSrv.userIPv6Prefix())
+	}
 	disabledSrv.users.update([]adapter.User{{ID: 1}}, 0)
-	if u1 := disabledSrv.users.get(1); u1 == nil || u1.dialer != nil {
+	if u1 := disabledSrv.users.get(1); u1 == nil || u1.getDialer() != nil {
 		t.Fatalf("expected nil per-user dialer when disabled")
 	}
 	if disabledSrv.dialerForUser(disabledSrv.users.get(1)) != disabledSrv.dialer {
@@ -223,30 +253,42 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 		t.Fatalf("NewServer enabled: %v", err)
 	}
 	defer enabledSrv.Close()
+	if got := enabledSrv.userIPv6Prefix(); got != "2a13:edc0:1:7:8000::/65" {
+		t.Fatalf("userIPv6Prefix = %q, want 2a13:edc0:1:7:8000::/65", got)
+	}
 
 	enabledSrv.users.update([]adapter.User{{ID: 10}, {ID: 20}}, 0)
 	u10 := enabledSrv.users.get(10)
 	u20 := enabledSrv.users.get(20)
-	if u10 == nil || u10.dialer == nil || u20 == nil || u20.dialer == nil {
+	if u10 == nil || u10.getDialer() == nil || u20 == nil || u20.getDialer() == nil {
 		t.Fatalf("expected non-nil per-user dialers")
 	}
-	if u10.dialer == enabledSrv.dialer || u10.dialer == u20.dialer {
+	d10 := u10.getDialer()
+	d20 := u20.getDialer()
+	if d10 == enabledSrv.dialer || d10 == d20 {
 		t.Fatalf("expected distinct per-user dialer instances")
 	}
-	if _, ok := u10.dialer.(*privateFilterDialer); !ok {
-		t.Fatalf("expected privateFilterDialer wrapper, got %T", u10.dialer)
+	if _, ok := d10.(*privateFilterDialer); !ok {
+		t.Fatalf("expected privateFilterDialer wrapper, got %T", d10)
 	}
-	if _, ok := u10.dialer.(*privateFilterDialer).Dialer.(*dialer.DefaultDialer); !ok {
-		t.Fatalf("expected inner *dialer.DefaultDialer, got %T", u10.dialer.(*privateFilterDialer).Dialer)
+	if _, ok := d10.(*privateFilterDialer).Dialer.(*dialer.DefaultDialer); !ok {
+		t.Fatalf("expected inner *dialer.DefaultDialer, got %T", d10.(*privateFilterDialer).Dialer)
 	}
 
-	// Existing user keeps its dialer across updates; new user gets one.
-	enabledSrv.users.update([]adapter.User{{ID: 10}, {ID: 30}}, 0)
-	if enabledSrv.users.get(10) != u10 {
-		t.Fatalf("expected kept user state to persist")
+	// Existing user keeps its dialer across updates when epoch is unchanged,
+	// and hot-swaps its dialer when ipv6_epoch changes.
+	enabledSrv.users.update([]adapter.User{{ID: 10, IPv6Epoch: 0}, {ID: 30}}, 0)
+	if enabledSrv.users.get(10) != u10 || u10.getDialer() != d10 {
+		t.Fatalf("expected kept user state and dialer to persist when epoch unchanged")
 	}
-	if u30 := enabledSrv.users.get(30); u30 == nil || u30.dialer == nil {
+	if u30 := enabledSrv.users.get(30); u30 == nil || u30.getDialer() == nil {
 		t.Fatalf("expected new user to get a dialer")
+	}
+
+	enabledSrv.users.update([]adapter.User{{ID: 10, IPv6Epoch: 1}, {ID: 30}}, 0)
+	d10Rotated := u10.getDialer()
+	if d10Rotated == nil || d10Rotated == d10 {
+		t.Fatalf("expected dialer to hot-update when ipv6_epoch changed")
 	}
 
 	// AllowPrivateDestinations skips privateFilterDialer wrapper.
@@ -264,8 +306,8 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 	}
 	defer allowPrivateSrv.Close()
 	allowPrivateSrv.users.update([]adapter.User{{ID: 1}}, 0)
-	if _, ok := allowPrivateSrv.users.get(1).dialer.(*dialer.DefaultDialer); !ok {
-		t.Fatalf("expected direct *dialer.DefaultDialer, got %T", allowPrivateSrv.users.get(1).dialer)
+	if _, ok := allowPrivateSrv.users.get(1).getDialer().(*dialer.DefaultDialer); !ok {
+		t.Fatalf("expected direct *dialer.DefaultDialer, got %T", allowPrivateSrv.users.get(1).getDialer())
 	}
 
 	// NetworkStrategy conflict with Inet6BindAddress is caught at NewServer time.

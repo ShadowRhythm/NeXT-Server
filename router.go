@@ -180,8 +180,10 @@ func (s *Server) logRefusal(ctx context.Context, user *userState, err error) {
 }
 
 func (s *Server) dialerForUser(user *userState) N.Dialer {
-	if user != nil && user.dialer != nil {
-		return user.dialer
+	if user != nil {
+		if d := user.getDialer(); d != nil {
+			return d
+		}
 	}
 	return s.dialer
 }

@@ -256,6 +256,7 @@ type user struct {
 	ID         int    `json:"id"`
 	SpeedLimit Number `json:"node_speedlimit"`
 	IPLimit    Number `json:"node_iplimit"`
+	IPv6Epoch  Number `json:"ipv6_epoch"`
 	Password   string `json:"passwd"`
 	UUID       string `json:"uuid"`
 }
@@ -285,12 +286,17 @@ func (c *Client) FetchUsers(ctx context.Context) ([]adapter.User, error) {
 		if ipLimit < 0 {
 			ipLimit = 0
 		}
+		ipv6Epoch := int(it.IPv6Epoch)
+		if ipv6Epoch < 0 {
+			ipv6Epoch = 0
+		}
 		result = append(result, adapter.User{
 			ID:         it.ID,
 			UUID:       it.UUID,
 			Password:   it.Password,
 			SpeedLimit: mbpsToBytes(float64(it.SpeedLimit)),
 			IPLimit:    ipLimit,
+			IPv6Epoch:  ipv6Epoch,
 		})
 	}
 	return result, nil

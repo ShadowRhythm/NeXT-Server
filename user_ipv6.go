@@ -55,12 +55,17 @@ func parseUserIPv6Options(options option.ServerOptions) (*userIPv6Config, error)
 	}, nil
 }
 
-// addressForUser deterministically maps a panel user ID into the configured
-// IPv6 prefix using HMAC-SHA256.
-func (c *userIPv6Config) addressForUser(userID int) netip.Addr {
+// addressForUser deterministically maps a panel user ID and rotation epoch into
+// the configured IPv6 prefix using HMAC-SHA256.
+func (c *userIPv6Config) addressForUser(userID, epoch int) netip.Addr {
 	mac := hmac.New(sha256.New, []byte(c.salt))
-	var idBuf [32]byte
-	mac.Write(strconv.AppendInt(idBuf[:0], int64(userID), 10))
+	var idBuf [64]byte
+	msg := strconv.AppendInt(idBuf[:0], int64(userID), 10)
+	if epoch != 0 {
+		msg = append(msg, ':')
+		msg = strconv.AppendInt(msg, int64(epoch), 10)
+	}
+	mac.Write(msg)
 	sum := mac.Sum(nil)
 
 	base := c.prefix.Addr().As16()
@@ -89,12 +94,19 @@ func (c *userIPv6Config) addressForUser(userID int) netip.Addr {
 	return addr
 }
 
-func (s *Server) buildUserDialer(userID int) (N.Dialer, error) {
+func (s *Server) userIPv6Prefix() string {
+	if s.userIPv6 == nil {
+		return ""
+	}
+	return s.userIPv6.prefix.String()
+}
+
+func (s *Server) buildUserDialer(userID, epoch int) (N.Dialer, error) {
 	if s.userIPv6 == nil {
 		return nil, nil
 	}
 	dialerOptions := common.PtrValueOrDefault(s.options.Dialer)
-	bindAddr := badoption.Addr(s.userIPv6.addressForUser(userID))
+	bindAddr := badoption.Addr(s.userIPv6.addressForUser(userID, epoch))
 	dialerOptions.Inet6BindAddress = &bindAddr
 	userDialer, err := dialer.NewDefault(s.ctx, dialerOptions)
 	if err != nil {

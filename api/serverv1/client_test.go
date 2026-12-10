@@ -104,15 +104,21 @@ func TestDetectRuleTypes(t *testing.T) {
 }
 
 func TestFetchUsersIncludesIPLimitAndHeartbeatParsesKickIPs(t *testing.T) {
+	var heartbeatBodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/server/v1/users":
 			w.Write([]byte(`{"data": [
-				{"id": 1, "node_speedlimit": 10, "node_iplimit": 2, "uuid": "u1"},
-				{"id": 2, "node_speedlimit": "0", "node_iplimit": "3", "uuid": "u2"},
-				{"id": 3, "node_speedlimit": 0, "node_iplimit": -1, "uuid": "u3"}
+				{"id": 1, "node_speedlimit": 10, "node_iplimit": 2, "ipv6_epoch": 3, "uuid": "u1"},
+				{"id": 2, "node_speedlimit": "0", "node_iplimit": "3", "ipv6_epoch": "5", "uuid": "u2"},
+				{"id": 3, "node_speedlimit": 0, "node_iplimit": -1, "ipv6_epoch": -2, "uuid": "u3"}
 			]}`))
 		case "/api/server/v1/heartbeat":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode heartbeat body: %v", err)
+			}
+			heartbeatBodies = append(heartbeatBodies, body)
 			w.Write([]byte(`{"data": "ok", "upgrade": false, "restart": false, "kick_ips": [{"user_id": 1, "ip": "1.2.3.4"}, {"user_id": 0, "ip": "9.9.9.9"}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -132,12 +138,29 @@ func TestFetchUsersIncludesIPLimitAndHeartbeatParsesKickIPs(t *testing.T) {
 	if len(users) != 3 || users[0].IPLimit != 2 || users[1].IPLimit != 3 || users[2].IPLimit != 0 {
 		t.Fatalf("unexpected users ip limits: %+v", users)
 	}
+	if users[0].IPv6Epoch != 3 || users[1].IPv6Epoch != 5 || users[2].IPv6Epoch != 0 {
+		t.Fatalf("unexpected users ipv6_epoch: %+v", users)
+	}
 
-	hb, err := client.Heartbeat(context.Background(), 2)
+	hb, err := client.Heartbeat(context.Background(), adapter.HeartbeatRequest{OnlineUsers: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(hb.KickIPs) != 1 || hb.KickIPs[0].UserID != 1 || hb.KickIPs[0].IP != "1.2.3.4" {
 		t.Fatalf("unexpected heartbeat kick_ips: %+v", hb.KickIPs)
+	}
+	if _, hasPrefix := heartbeatBodies[0]["user_ipv6_prefix"]; hasPrefix {
+		t.Fatalf("expected user_ipv6_prefix omitted when empty, got %+v", heartbeatBodies[0])
+	}
+
+	_, err = client.Heartbeat(context.Background(), adapter.HeartbeatRequest{
+		OnlineUsers:    4,
+		UserIPv6Prefix: "2a13:edc0:1:7:8000::/65",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := heartbeatBodies[1]["user_ipv6_prefix"]; got != "2a13:edc0:1:7:8000::/65" {
+		t.Fatalf("user_ipv6_prefix = %v, want 2a13:edc0:1:7:8000::/65", got)
 	}
 }

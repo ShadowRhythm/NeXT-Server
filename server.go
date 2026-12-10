@@ -120,12 +120,12 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 	}
 	server.userIPv6 = userIPv6
 	if userIPv6 != nil {
-		if _, err = server.buildUserDialer(0); err != nil {
+		if _, err = server.buildUserDialer(0, 0); err != nil {
 			cancel()
 			return nil, err
 		}
-		server.users.makeDialer = func(userID int) N.Dialer {
-			userDialer, buildErr := server.buildUserDialer(userID)
+		server.users.makeDialer = func(userID, epoch int) N.Dialer {
+			userDialer, buildErr := server.buildUserDialer(userID, epoch)
 			if buildErr != nil {
 				logger.Error(buildErr)
 				return nil
@@ -215,7 +215,10 @@ func (s *Server) Start() error {
 	go s.loop(s.pullInterval, s.pullOnce)
 	go s.loop(s.pushInterval, s.pushOnce)
 	go func() {
-		hb, err := s.api.Heartbeat(s.ctx, 0)
+		hb, err := s.api.Heartbeat(s.ctx, adapter.HeartbeatRequest{
+			OnlineUsers:    0,
+			UserIPv6Prefix: s.userIPv6Prefix(),
+		})
 		if err != nil && !E.IsClosedOrCanceled(err) {
 			s.logger.Error("heartbeat: ", err)
 		}
@@ -448,7 +451,10 @@ func (s *Server) pushOnce() {
 			online = append(online, adapter.UserOnline{UserID: id, IP: address.String()})
 		}
 	}
-	hb, heartbeatErr := s.api.Heartbeat(s.ctx, onlineUsers)
+	hb, heartbeatErr := s.api.Heartbeat(s.ctx, adapter.HeartbeatRequest{
+		OnlineUsers:    onlineUsers,
+		UserIPv6Prefix: s.userIPv6Prefix(),
+	})
 	s.logError("heartbeat", heartbeatErr)
 	s.applyKickIPs(hb.KickIPs)
 	online = filterKickedOnline(online, hb.KickIPs)

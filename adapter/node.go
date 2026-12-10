@@ -98,6 +98,8 @@ type User struct {
 	SpeedLimit uint64
 	// IPLimit is the maximum concurrent distinct IPs allowed, 0 for unlimited.
 	IPLimit int
+	// IPv6Epoch versions the user's derived outbound IPv6 address on this node.
+	IPv6Epoch int
 }
 
 // DetectRuleType selects what a detect rule's regex is matched against. The
@@ -140,6 +142,11 @@ type UserKickIP struct {
 	IP     string
 }
 
+type HeartbeatRequest struct {
+	OnlineUsers    int
+	UserIPv6Prefix string
+}
+
 type HeartbeatResponse struct {
 	Upgrade bool
 	Restart bool
@@ -155,7 +162,7 @@ type APIClient interface {
 	FetchNodeConfig(ctx context.Context) (*NodeConfig, error)
 	FetchUsers(ctx context.Context) ([]User, error)
 	FetchDetectRules(ctx context.Context) ([]DetectRule, error)
-	Heartbeat(ctx context.Context, onlineUsers int) (HeartbeatResponse, error)
+	Heartbeat(ctx context.Context, request HeartbeatRequest) (HeartbeatResponse, error)
 	ReportTraffic(ctx context.Context, reportID string, items []UserTraffic) error
 	ReportOnline(ctx context.Context, items []UserOnline) error
 	ReportDetectLogs(ctx context.Context, reportID string, items []DetectLog) error
