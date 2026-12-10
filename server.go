@@ -121,7 +121,7 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 	}
 	server.userIPv6 = userIPv6
 	if userIPv6 != nil {
-		probeDialer, probeErr := server.buildUserDialer(0, 0)
+		probeDialer, probeErr := server.buildProbeDialer()
 		if probeErr != nil {
 			cancel()
 			return nil, probeErr

@@ -362,6 +362,31 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 		t.Fatalf("expected direct *dialer.DefaultDialer, got %T", allowPrivateSrv.users.get(1).getDialer())
 	}
 
+	// Probe dialer uses health_check.timeout instead of dialer.connect_timeout.
+	slowHC, err := NewServer(ctx, logger, nopReporter, option.ServerOptions{
+		URL: "https://panel.example.com",
+		Key: "node-key",
+		Dialer: &boxOption.DialerOptions{
+			AbstractDialerOptions: boxOption.AbstractDialerOptions{
+				ConnectTimeout: badoption.Duration(2 * time.Second),
+			},
+		},
+		UserIPv6: &option.UserIPv6Options{
+			Enabled: true,
+			Prefix:  "2a13:edc0:1:7:8000::/65",
+			HealthCheck: &option.UserIPv6HealthCheckOptions{
+				Timeout: badoption.Duration(25 * time.Second),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer slowHC: %v", err)
+	}
+	defer slowHC.Close()
+	if slowHC.userIPv6Monitor == nil || slowHC.userIPv6Monitor.timeout != 25*time.Second {
+		t.Fatalf("expected monitor timeout 25s, got %+v", slowHC.userIPv6Monitor)
+	}
+
 	// NetworkStrategy conflict with Inet6BindAddress is caught at NewServer time.
 	strategy := boxOption.NetworkStrategy(0)
 	_, err = NewServer(ctx, logger, nopReporter, option.ServerOptions{

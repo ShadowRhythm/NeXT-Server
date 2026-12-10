@@ -23,6 +23,7 @@ import (
 
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
+	boxOption "github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -200,10 +201,24 @@ func (s *Server) userIPv6Status() string {
 }
 
 func (s *Server) buildUserDialer(userID, epoch int) (N.Dialer, error) {
+	return s.buildUserDialerWithOptions(userID, epoch, common.PtrValueOrDefault(s.options.Dialer))
+}
+
+func (s *Server) buildProbeDialer() (N.Dialer, error) {
 	if s.userIPv6 == nil {
 		return nil, nil
 	}
 	dialerOptions := common.PtrValueOrDefault(s.options.Dialer)
+	if s.userIPv6.healthCheck.timeout > 0 {
+		dialerOptions.ConnectTimeout = badoption.Duration(s.userIPv6.healthCheck.timeout)
+	}
+	return s.buildUserDialerWithOptions(0, 0, dialerOptions)
+}
+
+func (s *Server) buildUserDialerWithOptions(userID, epoch int, dialerOptions boxOption.DialerOptions) (N.Dialer, error) {
+	if s.userIPv6 == nil {
+		return nil, nil
+	}
 	bindAddr := badoption.Addr(s.userIPv6.addressForUser(userID, epoch))
 	dialerOptions.Inet6BindAddress = &bindAddr
 	userDialer, err := dialer.NewDefault(s.ctx, dialerOptions)
