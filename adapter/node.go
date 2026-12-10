@@ -145,6 +145,7 @@ type UserKickIP struct {
 type HeartbeatRequest struct {
 	OnlineUsers    int
 	UserIPv6Prefix string
+	UserIPv6Status string
 }
 
 type HeartbeatResponse struct {

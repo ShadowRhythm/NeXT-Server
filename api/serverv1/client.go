@@ -190,10 +190,12 @@ func (c *Client) Heartbeat(ctx context.Context, req adapter.HeartbeatRequest) (a
 		OnlineUser     int    `json:"online_user"`
 		Version        string `json:"version"`
 		UserIPv6Prefix string `json:"user_ipv6_prefix,omitempty"`
+		UserIPv6Status string `json:"user_ipv6_status,omitempty"`
 	}{
 		OnlineUser:     req.OnlineUsers,
 		Version:        constant.Version,
 		UserIPv6Prefix: req.UserIPv6Prefix,
+		UserIPv6Status: req.UserIPv6Status,
 	})
 	if err != nil {
 		return adapter.HeartbeatResponse{}, err

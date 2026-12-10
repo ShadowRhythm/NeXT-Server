@@ -152,15 +152,22 @@ func TestFetchUsersIncludesIPLimitAndHeartbeatParsesKickIPs(t *testing.T) {
 	if _, hasPrefix := heartbeatBodies[0]["user_ipv6_prefix"]; hasPrefix {
 		t.Fatalf("expected user_ipv6_prefix omitted when empty, got %+v", heartbeatBodies[0])
 	}
+	if _, hasStatus := heartbeatBodies[0]["user_ipv6_status"]; hasStatus {
+		t.Fatalf("expected user_ipv6_status omitted when empty, got %+v", heartbeatBodies[0])
+	}
 
 	_, err = client.Heartbeat(context.Background(), adapter.HeartbeatRequest{
 		OnlineUsers:    4,
 		UserIPv6Prefix: "2a13:edc0:1:7:8000::/65",
+		UserIPv6Status: "fallback",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := heartbeatBodies[1]["user_ipv6_prefix"]; got != "2a13:edc0:1:7:8000::/65" {
 		t.Fatalf("user_ipv6_prefix = %v, want 2a13:edc0:1:7:8000::/65", got)
+	}
+	if got := heartbeatBodies[1]["user_ipv6_status"]; got != "fallback" {
+		t.Fatalf("user_ipv6_status = %v, want fallback", got)
 	}
 }

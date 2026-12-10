@@ -3,8 +3,17 @@ package nextserver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
 	"github.com/The-NeXT-Project/NeXT-Server/common/reporter"
@@ -15,6 +24,8 @@ import (
 	boxOption "github.com/sagernet/sing-box/option"
 	singJSON "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestUserIPv6OptionsDecode(t *testing.T) {
@@ -29,7 +40,13 @@ func TestUserIPv6OptionsDecode(t *testing.T) {
 				"key": "node-key",
 				"user_ipv6": {
 					"enabled": true,
-					"prefix": "2a13:edc0:1:7:8000::/65"
+					"prefix": "2a13:edc0:1:7:8000::/65",
+					"health_check": {
+						"interval": "1800s",
+						"timeout": "5s",
+						"targets": ["[2606:4700:4700::1111]:443"],
+						"notify_url": "https://notify.example.com/hook?msg={message}"
+					}
 				}
 			}
 		]
@@ -46,6 +63,9 @@ func TestUserIPv6OptionsDecode(t *testing.T) {
 	got := opts.Servers[1].UserIPv6
 	if got == nil || !got.Enabled || got.Prefix != "2a13:edc0:1:7:8000::/65" {
 		t.Fatalf("unexpected decoded user_ipv6: %+v", got)
+	}
+	if got.HealthCheck == nil || time.Duration(got.HealthCheck.Interval) != 30*time.Minute || time.Duration(got.HealthCheck.Timeout) != 5*time.Second {
+		t.Fatalf("unexpected health_check: %+v", got.HealthCheck)
 	}
 }
 
@@ -142,6 +162,40 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 	}
 	if cfg.key != base.Key {
 		t.Fatalf("expected key %q, got %q", base.Key, cfg.key)
+	}
+	if !cfg.healthCheck.enabled || cfg.healthCheck.interval != 30*time.Minute || cfg.healthCheck.timeout != 5*time.Second || len(cfg.healthCheck.targets) != 2 {
+		t.Fatalf("unexpected default healthCheck config: %+v", cfg.healthCheck)
+	}
+
+	// Health check validation cases.
+	hcInvalid := []struct {
+		name string
+		hc   *option.UserIPv6HealthCheckOptions
+	}{
+		{name: "negative_interval", hc: &option.UserIPv6HealthCheckOptions{Interval: badoption.Duration(-time.Second)}},
+		{name: "negative_timeout", hc: &option.UserIPv6HealthCheckOptions{Timeout: badoption.Duration(-time.Second)}},
+		{name: "invalid_target", hc: &option.UserIPv6HealthCheckOptions{Targets: []string{"no-port"}}},
+		{name: "bad_notify_scheme", hc: &option.UserIPv6HealthCheckOptions{NotifyURL: "ftp://example.com/hook"}},
+	}
+	for _, tc := range hcInvalid {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := valid
+			opts.UserIPv6 = &option.UserIPv6Options{Enabled: true, Prefix: "2a13:edc0:1:7:8000::/65", HealthCheck: tc.hc}
+			if _, err := parseUserIPv6Options(opts); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	disabledHC := valid
+	disabledHC.UserIPv6 = &option.UserIPv6Options{
+		Enabled:     true,
+		Prefix:      "2a13:edc0:1:7:8000::/65",
+		HealthCheck: &option.UserIPv6HealthCheckOptions{Disabled: true, NotifyURL: "invalid"},
+	}
+	cfgDisabledHC, err := parseUserIPv6Options(disabledHC)
+	if err != nil || cfgDisabledHC.healthCheck.enabled {
+		t.Fatalf("expected disabled healthCheck without error, got %+v, %v", cfgDisabledHC, err)
 	}
 }
 
@@ -325,5 +379,187 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("expected NewServer to fail when user_ipv6 conflicts with dialer.network_strategy")
+	}
+}
+
+type stubProbeDialer struct {
+	N.Dialer
+	fail atomic.Bool
+}
+
+func (d *stubProbeDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	if d.fail.Load() {
+		return nil, errors.New("probe dial failed")
+	}
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+func TestUserIPv6MonitorFallbackAndRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	logger := log.NewNOPFactory().Logger()
+	nopReporter, err := reporter.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probeDialer := &stubProbeDialer{}
+	mainDialer := &stubProbeDialer{}
+	server := &Server{
+		ctx:      ctx,
+		logger:   logger,
+		reporter: nopReporter,
+		dialer:   mainDialer,
+		userIPv6: &userIPv6Config{prefix: netip.MustParsePrefix("2a13:edc0:1:7:8000::/65")},
+	}
+	user := newUserState(ctx, 42)
+	user.setDialer(probeDialer)
+
+	mon := newUserIPv6Monitor(
+		ctx,
+		logger,
+		nopReporter,
+		server.userIPv6Prefix(),
+		userIPv6HealthConfig{
+			enabled:  true,
+			interval: time.Minute,
+			timeout:  time.Second,
+			targets:  []M.Socksaddr{M.ParseSocksaddr("[2606:4700:4700::1111]:443")},
+		},
+		probeDialer,
+		mainDialer,
+	)
+	mon.retryDelay = time.Millisecond
+	server.userIPv6Monitor = mon
+
+	// Healthy initially.
+	mon.checkOnce()
+	if mon.inFallback() || server.userIPv6Status() != userIPv6StatusOK {
+		t.Fatalf("expected healthy status, got fallback=%v status=%s", mon.inFallback(), server.userIPv6Status())
+	}
+	if server.dialerForUser(user) != probeDialer {
+		t.Fatalf("expected user dialer when healthy")
+	}
+
+	// Both probe and main failing -> full outage, should NOT fall back.
+	probeDialer.fail.Store(true)
+	mainDialer.fail.Store(true)
+	mon.checkOnce()
+	if mon.inFallback() {
+		t.Fatalf("expected no fallback when main dialer also fails")
+	}
+
+	// Main works while probe fails -> triggers fallback.
+	mainDialer.fail.Store(false)
+	mon.checkOnce()
+	if !mon.inFallback() || server.userIPv6Status() != userIPv6StatusFallback {
+		t.Fatalf("expected fallback status, got fallback=%v status=%s", mon.inFallback(), server.userIPv6Status())
+	}
+	if server.dialerForUser(user) != mainDialer {
+		t.Fatalf("expected dialerForUser to return mainDialer during fallback")
+	}
+
+	// Probe recovers -> resumes user dialer.
+	probeDialer.fail.Store(false)
+	mon.checkOnce()
+	if mon.inFallback() || server.userIPv6Status() != userIPv6StatusOK {
+		t.Fatalf("expected recovered status, got fallback=%v status=%s", mon.inFallback(), server.userIPv6Status())
+	}
+	if server.dialerForUser(user) != probeDialer {
+		t.Fatalf("expected dialerForUser to resume user dialer after recovery")
+	}
+}
+
+func TestUserIPv6MonitorNotifications(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	logger := log.NewNOPFactory().Logger()
+	nopReporter, err := reporter.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var getMessages []string
+	var postEvents []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			getMessages = append(getMessages, r.URL.Query().Get("text"))
+		case http.MethodPost:
+			var body map[string]any
+			if decErr := json.NewDecoder(r.Body).Decode(&body); decErr == nil {
+				postEvents = append(postEvents, body)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	probeDialer := &stubProbeDialer{}
+	mainDialer := &stubProbeDialer{}
+
+	// Test {message} GET placeholder notification (e.g. Telegram/Bark).
+	monGet := newUserIPv6Monitor(
+		ctx,
+		logger,
+		nopReporter,
+		"2a13:edc0:1:7:8000::/65",
+		userIPv6HealthConfig{
+			enabled:   true,
+			interval:  time.Minute,
+			timeout:   time.Second,
+			targets:   []M.Socksaddr{M.ParseSocksaddr("[2606:4700:4700::1111]:443")},
+			notifyURL: srv.URL + "/sendMessage?text={message}",
+		},
+		probeDialer,
+		mainDialer,
+	)
+	monGet.retryDelay = time.Millisecond
+
+	probeDialer.fail.Store(true)
+	monGet.checkOnce()
+	monGet.checkOnce() // repeated failure must not send duplicate notification
+	probeDialer.fail.Store(false)
+	monGet.checkOnce()
+
+	mu.Lock()
+	if len(getMessages) != 2 || !strings.Contains(getMessages[0], "fallback active") || !strings.Contains(getMessages[1], "recovered") {
+		mu.Unlock()
+		t.Fatalf("unexpected GET notifications: %+v", getMessages)
+	}
+	mu.Unlock()
+
+	// Test JSON POST webhook notification.
+	monPost := newUserIPv6Monitor(
+		ctx,
+		logger,
+		nopReporter,
+		"2a13:edc0:1:7:8000::/65",
+		userIPv6HealthConfig{
+			enabled:   true,
+			interval:  time.Minute,
+			timeout:   time.Second,
+			targets:   []M.Socksaddr{M.ParseSocksaddr("[2606:4700:4700::1111]:443")},
+			notifyURL: srv.URL + "/webhook",
+		},
+		probeDialer,
+		mainDialer,
+	)
+	monPost.retryDelay = time.Millisecond
+	probeDialer.fail.Store(true)
+	monPost.checkOnce()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(postEvents) != 1 || postEvents[0]["event"] != "user_ipv6_fallback" || postEvents[0]["prefix"] != "2a13:edc0:1:7:8000::/65" {
+		t.Fatalf("unexpected POST notifications: %+v", postEvents)
 	}
 }

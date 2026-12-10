@@ -40,11 +40,12 @@ type Server struct {
 	options  option.ServerOptions
 	api      adapter.APIClient
 
-	dialer        N.Dialer
-	userIPv6      *userIPv6Config
-	resolveDomain bool
-	connections   *route.ConnectionManager
-	users         *userTable
+	dialer          N.Dialer
+	userIPv6        *userIPv6Config
+	userIPv6Monitor *userIPv6Monitor
+	resolveDomain   bool
+	connections     *route.ConnectionManager
+	users           *userTable
 	// local is nil with allow_private_destinations.
 	local   *localAddresses
 	auditor *auditor
@@ -120,9 +121,21 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 	}
 	server.userIPv6 = userIPv6
 	if userIPv6 != nil {
-		if _, err = server.buildUserDialer(0, 0); err != nil {
+		probeDialer, probeErr := server.buildUserDialer(0, 0)
+		if probeErr != nil {
 			cancel()
-			return nil, err
+			return nil, probeErr
+		}
+		if userIPv6.healthCheck.enabled {
+			server.userIPv6Monitor = newUserIPv6Monitor(
+				ctx,
+				logger,
+				errorReporter,
+				server.userIPv6Prefix(),
+				userIPv6.healthCheck,
+				probeDialer,
+				server.dialer,
+			)
 		}
 		server.users.makeDialer = func(userID, epoch int) N.Dialer {
 			userDialer, buildErr := server.buildUserDialer(userID, epoch)
@@ -214,10 +227,15 @@ func (s *Server) Start() error {
 	s.loops.Add(2)
 	go s.loop(s.pullInterval, s.pullOnce)
 	go s.loop(s.pushInterval, s.pushOnce)
+	if s.userIPv6Monitor != nil {
+		s.loops.Add(1)
+		go s.userIPv6Monitor.run(&s.loops)
+	}
 	go func() {
 		hb, err := s.api.Heartbeat(s.ctx, adapter.HeartbeatRequest{
 			OnlineUsers:    0,
 			UserIPv6Prefix: s.userIPv6Prefix(),
+			UserIPv6Status: s.userIPv6Status(),
 		})
 		if err != nil && !E.IsClosedOrCanceled(err) {
 			s.logger.Error("heartbeat: ", err)
@@ -454,6 +472,7 @@ func (s *Server) pushOnce() {
 	hb, heartbeatErr := s.api.Heartbeat(s.ctx, adapter.HeartbeatRequest{
 		OnlineUsers:    onlineUsers,
 		UserIPv6Prefix: s.userIPv6Prefix(),
+		UserIPv6Status: s.userIPv6Status(),
 	})
 	s.logError("heartbeat", heartbeatErr)
 	s.applyKickIPs(hb.KickIPs)

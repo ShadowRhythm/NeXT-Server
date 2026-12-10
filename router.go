@@ -180,7 +180,7 @@ func (s *Server) logRefusal(ctx context.Context, user *userState, err error) {
 }
 
 func (s *Server) dialerForUser(user *userState) N.Dialer {
-	if user != nil {
+	if user != nil && !s.userIPv6Monitor.inFallback() {
 		if d := user.getDialer(); d != nil {
 			return d
 		}
