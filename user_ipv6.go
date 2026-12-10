@@ -32,10 +32,11 @@ import (
 )
 
 const (
-	defaultUserIPv6CheckInterval = 30 * time.Minute
-	defaultUserIPv6CheckTimeout  = 5 * time.Second
-	defaultUserIPv6RetryDelay    = 2 * time.Second
-	userIPv6NotifyTimeout        = 10 * time.Second
+	defaultUserIPv6CheckInterval    = 30 * time.Minute
+	defaultUserIPv6RecoveryInterval = 5 * time.Minute
+	defaultUserIPv6CheckTimeout     = 15 * time.Second
+	defaultUserIPv6RetryDelay       = 5 * time.Second
+	userIPv6NotifyTimeout           = 10 * time.Second
 
 	userIPv6StatusOK       = "ok"
 	userIPv6StatusFallback = "fallback"
@@ -284,18 +285,26 @@ func (m *userIPv6Monitor) inFallback() bool {
 	return m != nil && m.fallback.Load()
 }
 
+func (m *userIPv6Monitor) nextInterval() time.Duration {
+	if m.inFallback() && m.interval > defaultUserIPv6RecoveryInterval {
+		return defaultUserIPv6RecoveryInterval
+	}
+	return m.interval
+}
+
 func (m *userIPv6Monitor) run(loops *sync.WaitGroup) {
 	defer loops.Done()
 	defer m.reporter.Recover()
 	m.checkOnce()
-	ticker := time.NewTicker(m.interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(m.nextInterval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-m.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			m.checkOnce()
+			timer.Reset(m.nextInterval())
 		}
 	}
 }

@@ -163,7 +163,7 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 	if cfg.key != base.Key {
 		t.Fatalf("expected key %q, got %q", base.Key, cfg.key)
 	}
-	if !cfg.healthCheck.enabled || cfg.healthCheck.interval != 30*time.Minute || cfg.healthCheck.timeout != 5*time.Second || len(cfg.healthCheck.targets) != 2 {
+	if !cfg.healthCheck.enabled || cfg.healthCheck.interval != 30*time.Minute || cfg.healthCheck.timeout != 15*time.Second || len(cfg.healthCheck.targets) != 2 {
 		t.Fatalf("unexpected default healthCheck config: %+v", cfg.healthCheck)
 	}
 
@@ -464,6 +464,17 @@ func TestUserIPv6MonitorFallbackAndRecovery(t *testing.T) {
 	mon.checkOnce()
 	if mon.inFallback() || server.userIPv6Status() != userIPv6StatusOK {
 		t.Fatalf("expected healthy status, got fallback=%v status=%s", mon.inFallback(), server.userIPv6Status())
+	}
+	if got := mon.nextInterval(); got != time.Minute {
+		t.Fatalf("nextInterval() = %v, want 1m", got)
+	}
+	mon30m := &userIPv6Monitor{interval: 30 * time.Minute}
+	if got := mon30m.nextInterval(); got != 30*time.Minute {
+		t.Fatalf("healthy 30m nextInterval() = %v, want 30m", got)
+	}
+	mon30m.fallback.Store(true)
+	if got := mon30m.nextInterval(); got != 5*time.Minute {
+		t.Fatalf("fallback nextInterval() = %v, want 5m", got)
 	}
 	if server.dialerForUser(user) != probeDialer {
 		t.Fatalf("expected user dialer when healthy")
