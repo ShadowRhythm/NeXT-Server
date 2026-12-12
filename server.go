@@ -195,9 +195,7 @@ func (s *Server) Start() error {
 	go s.loop(s.pushInterval, s.pushOnce)
 	go func() {
 		hb, err := s.api.Heartbeat(s.ctx, 0)
-		if err != nil && !E.IsClosedOrCanceled(err) {
-			s.logger.Error("heartbeat: ", err)
-		}
+		s.logError("heartbeat", err)
 		s.applyKickIPs(hb.KickIPs)
 		if hb.Upgrade {
 			s.triggerUpgrade()
@@ -258,8 +256,10 @@ func (s *Server) loop(interval time.Duration, run func()) {
 	}
 }
 
+// logError logs server-level failures (such as panel timeouts and connection
+// resets) while staying silent once the server's context is canceled on Close.
 func (s *Server) logError(message string, err error) {
-	if err != nil && !E.IsClosedOrCanceled(err) {
+	if err != nil && s.ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 		s.logger.Error(message, ": ", err)
 	}
 }

@@ -3,7 +3,9 @@ package nextserver
 import (
 	"context"
 	"errors"
+	"io"
 	"regexp"
+	"syscall"
 	"testing"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
 )
 
 type sentReport struct {
@@ -172,5 +175,35 @@ func TestReportIDs(t *testing.T) {
 			t.Fatal("bad or repeated report ID: ", id)
 		}
 		seen[id] = true
+	}
+}
+
+type errorRecorder struct {
+	log.ContextLogger
+	messages []string
+}
+
+func (r *errorRecorder) Error(args ...any) {
+	r.messages = append(r.messages, F.ToString(args...))
+}
+
+func TestLogErrorReportsTimeoutsAndResets(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	recorder := &errorRecorder{ContextLogger: log.NewNOPFactory().Logger()}
+	srv := &Server{ctx: ctx, logger: recorder}
+
+	srv.logError("report traffic", E.Cause(context.DeadlineExceeded, "POST /users/traffic"))
+	srv.logError("report traffic", E.Cause(io.EOF, "POST /users/traffic"))
+	srv.logError("report traffic", E.Cause(syscall.ECONNRESET, "POST /users/traffic"))
+	srv.logError("report traffic", context.Canceled)
+
+	if len(recorder.messages) != 3 {
+		t.Fatalf("expected 3 runtime errors logged, got %d: %v", len(recorder.messages), recorder.messages)
+	}
+
+	cancel()
+	srv.logError("report traffic", io.EOF)
+	if len(recorder.messages) != 3 {
+		t.Fatalf("expected shutdown errors to be suppressed, got %v", recorder.messages)
 	}
 }
