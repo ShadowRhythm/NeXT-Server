@@ -13,6 +13,7 @@ import (
 	"github.com/The-NeXT-Project/NeXT-Server/constant"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 )
 
 var errIPLimitCooldown = E.New("ip limit cooldown")
@@ -39,12 +40,18 @@ type userState struct {
 	limiter    atomic.Pointer[limit.Limiter]
 	speedLimit atomic.Uint64
 	ipLimit    atomic.Int64
+	dialer     atomic.Pointer[userDialer]
+	ipv6Epoch  int // Owned by userTable.update.
 
 	access    sync.Mutex
 	ips       map[netip.Addr]*ipActivity
 	cooldowns map[netip.Addr]time.Time
 	seq       uint64
 	active    int
+}
+
+type userDialer struct {
+	dialer N.Dialer
 }
 
 type connectionScope struct {
@@ -80,6 +87,21 @@ func (u *userState) closeConnections() {
 	if previous := u.scope.Swap(&connectionScope{ctx: ctx, cancel: cancel}); previous != nil {
 		previous.cancel()
 	}
+}
+
+func (u *userState) getDialer() N.Dialer {
+	if holder := u.dialer.Load(); holder != nil {
+		return holder.dialer
+	}
+	return nil
+}
+
+func (u *userState) setDialer(d N.Dialer) {
+	if d == nil {
+		u.dialer.Store(nil)
+		return
+	}
+	u.dialer.Store(&userDialer{dialer: d})
 }
 
 func (u *userState) setSpeedLimit(bytesPerSecond uint64) {
@@ -296,8 +318,9 @@ func (u *userState) activeConnections() int {
 // userTable maps panel user IDs to their state. Lookups are lock-free; updates
 // come only from the pull loop.
 type userTable struct {
-	ctx     context.Context
-	current atomic.Pointer[map[int]*userState]
+	ctx        context.Context
+	current    atomic.Pointer[map[int]*userState]
+	makeDialer func(userID, epoch int) N.Dialer
 
 	access sync.Mutex
 	// retired users are no longer served but may still have unreported
@@ -329,6 +352,13 @@ func (t *userTable) update(users []adapter.User, nodeSpeedLimit uint64) {
 		state := previous[user.ID]
 		if state == nil {
 			state = newUserState(t.ctx, user.ID)
+			state.ipv6Epoch = user.IPv6Epoch
+			if t.makeDialer != nil {
+				state.setDialer(t.makeDialer(user.ID, user.IPv6Epoch))
+			}
+		} else if t.makeDialer != nil && state.ipv6Epoch != user.IPv6Epoch {
+			state.ipv6Epoch = user.IPv6Epoch
+			state.setDialer(t.makeDialer(user.ID, user.IPv6Epoch))
 		}
 		state.setSpeedLimit(effectiveLimit(nodeSpeedLimit, user.SpeedLimit))
 		state.setIPLimit(user.IPLimit)

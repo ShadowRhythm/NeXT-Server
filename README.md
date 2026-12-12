@@ -47,6 +47,7 @@ The node listens on `offset_port_node`, falling back to `offset_port_user`, then
       "masquerade": null,            // Hysteria2 HTTP/3 masquerade, e.g. "http://127.0.0.1:80" or {"type": "file", "directory": "/var/www/html"}
       "dialer": {},                  // sing-box dialer options for outbound traffic
       "front_proxy": null,           // { "type": "socks5"|"socks4"|"socks4a"|"http", "server": "host:port", ... }
+      "user_ipv6": null,             // { "enabled": true, "prefix": "2001:db8::/64" } per-user outbound IPv6 with 30m health check & fallback
       "allow_private_destinations": false, // let users reach the node itself and its private networks
       "abuse": {}                    // BitTorrent, spam, port scan and flood checks, see below
     }
