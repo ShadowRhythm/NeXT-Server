@@ -216,7 +216,7 @@ func (g *abuseGuard) refreshSignatures(ctx context.Context) {
 	if summary != "" {
 		g.logger.Info(summary)
 	}
-	if err != nil && !E.IsClosedOrCanceled(err) {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 		g.logger.Warn("update abuse signatures, keeping the last good ones: ", err)
 	}
 }
