@@ -150,6 +150,9 @@ func parseUserIPv6HealthCheck(hc *option.UserIPv6HealthCheckOptions) (userIPv6He
 		if !addr.IsValid() || addr.Port == 0 {
 			return userIPv6HealthConfig{}, E.New("user_ipv6.health_check: invalid target: ", raw)
 		}
+		if addr.IsIPv4() {
+			return userIPv6HealthConfig{}, E.New("user_ipv6.health_check: target must be IPv6 or domain: ", raw)
+		}
 		cfg.targets = append(cfg.targets, addr)
 	}
 	return cfg, nil
@@ -315,6 +318,7 @@ func (m *userIPv6Monitor) nextInterval() time.Duration {
 func (m *userIPv6Monitor) run(loops *sync.WaitGroup) {
 	defer loops.Done()
 	defer m.reporter.Recover()
+	defer m.httpClient.CloseIdleConnections()
 	m.checkOnce()
 	timer := time.NewTimer(m.nextInterval())
 	defer timer.Stop()
@@ -410,7 +414,7 @@ func dialProbeTarget(ctx context.Context, d N.Dialer, target M.Socksaddr) (net.C
 	if !target.IsFqdn() {
 		return d.DialContext(ctx, N.NetworkTCP, target)
 	}
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", target.Fqdn)
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip6", target.Fqdn)
 	if err != nil {
 		return nil, err
 	}

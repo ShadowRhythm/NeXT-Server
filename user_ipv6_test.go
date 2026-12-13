@@ -177,6 +177,7 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 		{name: "negative_timeout", hc: &option.UserIPv6HealthCheckOptions{Timeout: badoption.Duration(-time.Second)}},
 		{name: "negative_failure_threshold", hc: &option.UserIPv6HealthCheckOptions{FailureThreshold: -1}},
 		{name: "invalid_target", hc: &option.UserIPv6HealthCheckOptions{Targets: []string{"no-port"}}},
+		{name: "ipv4_target", hc: &option.UserIPv6HealthCheckOptions{Targets: []string{"1.1.1.1:443"}}},
 		{name: "bad_notify_scheme", hc: &option.UserIPv6HealthCheckOptions{NotifyURL: "ftp://example.com/hook"}},
 	}
 	for _, tc := range hcInvalid {
