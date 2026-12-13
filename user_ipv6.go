@@ -33,9 +33,11 @@ import (
 
 const (
 	defaultUserIPv6CheckInterval    = 30 * time.Minute
+	defaultUserIPv6ConfirmInterval  = 1 * time.Minute
 	defaultUserIPv6RecoveryInterval = 5 * time.Minute
 	defaultUserIPv6CheckTimeout     = 15 * time.Second
 	defaultUserIPv6RetryDelay       = 5 * time.Second
+	defaultUserIPv6FailureThreshold = 2
 	userIPv6NotifyTimeout           = 10 * time.Second
 
 	userIPv6StatusOK       = "ok"
@@ -48,11 +50,12 @@ var defaultUserIPv6CheckTargets = []string{
 }
 
 type userIPv6HealthConfig struct {
-	enabled   bool
-	interval  time.Duration
-	timeout   time.Duration
-	targets   []M.Socksaddr
-	notifyURL string
+	enabled          bool
+	interval         time.Duration
+	timeout          time.Duration
+	failureThreshold int
+	targets          []M.Socksaddr
+	notifyURL        string
 }
 
 type userIPv6Config struct {
@@ -101,9 +104,10 @@ func parseUserIPv6HealthCheck(hc *option.UserIPv6HealthCheckOptions) (userIPv6He
 		return userIPv6HealthConfig{enabled: false}, nil
 	}
 	cfg := userIPv6HealthConfig{
-		enabled:  true,
-		interval: defaultUserIPv6CheckInterval,
-		timeout:  defaultUserIPv6CheckTimeout,
+		enabled:          true,
+		interval:         defaultUserIPv6CheckInterval,
+		timeout:          defaultUserIPv6CheckTimeout,
+		failureThreshold: defaultUserIPv6FailureThreshold,
 	}
 	targetStrings := defaultUserIPv6CheckTargets
 	if hc != nil {
@@ -118,6 +122,12 @@ func parseUserIPv6HealthCheck(hc *option.UserIPv6HealthCheckOptions) (userIPv6He
 		}
 		if hc.Timeout > 0 {
 			cfg.timeout = time.Duration(hc.Timeout)
+		}
+		if hc.FailureThreshold < 0 {
+			return userIPv6HealthConfig{}, E.New("user_ipv6.health_check: invalid failure_threshold")
+		}
+		if hc.FailureThreshold > 0 {
+			cfg.failureThreshold = hc.FailureThreshold
 		}
 		if len(hc.Targets) > 0 {
 			targetStrings = hc.Targets
@@ -237,21 +247,23 @@ func (s *Server) buildUserDialerWithOptions(userID, epoch int, dialerOptions box
 }
 
 type userIPv6Monitor struct {
-	ctx        context.Context
-	logger     log.ContextLogger
-	reporter   reporter.Reporter
-	prefix     string
-	hostname   string
-	targets    []M.Socksaddr
-	interval   time.Duration
-	timeout    time.Duration
-	retryDelay time.Duration
-	notifyURL  string
-	httpClient *http.Client
+	ctx              context.Context
+	logger           log.ContextLogger
+	reporter         reporter.Reporter
+	prefix           string
+	hostname         string
+	targets          []M.Socksaddr
+	interval         time.Duration
+	timeout          time.Duration
+	retryDelay       time.Duration
+	failureThreshold int
+	notifyURL        string
+	httpClient       *http.Client
 
-	probeDialer N.Dialer
-	mainDialer  N.Dialer
-	fallback    atomic.Bool
+	probeDialer         N.Dialer
+	mainDialer          N.Dialer
+	consecutiveFailures atomic.Int32
+	fallback            atomic.Bool
 }
 
 func newUserIPv6Monitor(
@@ -264,20 +276,25 @@ func newUserIPv6Monitor(
 	mainDialer N.Dialer,
 ) *userIPv6Monitor {
 	hostname, _ := os.Hostname()
+	threshold := cfg.failureThreshold
+	if threshold <= 0 {
+		threshold = defaultUserIPv6FailureThreshold
+	}
 	return &userIPv6Monitor{
-		ctx:         ctx,
-		logger:      logger,
-		reporter:    errorReporter,
-		prefix:      prefix,
-		hostname:    hostname,
-		targets:     cfg.targets,
-		interval:    cfg.interval,
-		timeout:     cfg.timeout,
-		retryDelay:  defaultUserIPv6RetryDelay,
-		notifyURL:   cfg.notifyURL,
-		httpClient:  &http.Client{Timeout: userIPv6NotifyTimeout},
-		probeDialer: probeDialer,
-		mainDialer:  mainDialer,
+		ctx:              ctx,
+		logger:           logger,
+		reporter:         errorReporter,
+		prefix:           prefix,
+		hostname:         hostname,
+		targets:          cfg.targets,
+		interval:         cfg.interval,
+		timeout:          cfg.timeout,
+		retryDelay:       defaultUserIPv6RetryDelay,
+		failureThreshold: threshold,
+		notifyURL:        cfg.notifyURL,
+		httpClient:       &http.Client{Timeout: userIPv6NotifyTimeout},
+		probeDialer:      probeDialer,
+		mainDialer:       mainDialer,
 	}
 }
 
@@ -288,6 +305,9 @@ func (m *userIPv6Monitor) inFallback() bool {
 func (m *userIPv6Monitor) nextInterval() time.Duration {
 	if m.inFallback() && m.interval > defaultUserIPv6RecoveryInterval {
 		return defaultUserIPv6RecoveryInterval
+	}
+	if !m.inFallback() && m.consecutiveFailures.Load() > 0 && m.interval > defaultUserIPv6ConfirmInterval {
+		return defaultUserIPv6ConfirmInterval
 	}
 	return m.interval
 }
@@ -309,16 +329,21 @@ func (m *userIPv6Monitor) run(loops *sync.WaitGroup) {
 	}
 }
 
+func (m *userIPv6Monitor) markHealthy() {
+	m.consecutiveFailures.Store(0)
+	if m.fallback.CompareAndSwap(true, false) {
+		m.logger.Warn("user_ipv6 outbound recovered, resuming per-user IPv6 (prefix=", m.prefix, ")")
+		m.sendNotification(true, "")
+	}
+}
+
 func (m *userIPv6Monitor) checkOnce() {
 	if m.ctx.Err() != nil {
 		return
 	}
 	probeErr := m.probeTargets(m.probeDialer)
 	if probeErr == nil {
-		if m.fallback.CompareAndSwap(true, false) {
-			m.logger.Warn("user_ipv6 outbound recovered, resuming per-user IPv6 (prefix=", m.prefix, ")")
-			m.sendNotification(true, "")
-		}
+		m.markHealthy()
 		return
 	}
 	if m.ctx.Err() != nil {
@@ -334,10 +359,7 @@ func (m *userIPv6Monitor) checkOnce() {
 		case <-timer.C:
 		}
 		if retryErr := m.probeTargets(m.probeDialer); retryErr == nil {
-			if m.fallback.CompareAndSwap(true, false) {
-				m.logger.Warn("user_ipv6 outbound recovered, resuming per-user IPv6 (prefix=", m.prefix, ")")
-				m.sendNotification(true, "")
-			}
+			m.markHealthy()
 			return
 		} else {
 			probeErr = retryErr
@@ -346,9 +368,18 @@ func (m *userIPv6Monitor) checkOnce() {
 	// Only fall back when the primary node dialer can still reach a target,
 	// so a complete node outage does not falsely trigger fallback.
 	if mainErr := m.probeTargets(m.mainDialer); mainErr != nil {
+		m.consecutiveFailures.Store(0)
 		if !E.IsClosedOrCanceled(mainErr) {
 			m.logger.Debug("user_ipv6 probe skipped fallback because main dialer also failed: ", mainErr)
 		}
+		return
+	}
+	if m.inFallback() {
+		return
+	}
+	failures := int(m.consecutiveFailures.Add(1))
+	if failures < m.failureThreshold {
+		m.logger.Warn("user_ipv6 probe failed (", failures, "/", m.failureThreshold, "), rechecking in ", m.nextInterval(), " (prefix=", m.prefix, "): ", probeErr)
 		return
 	}
 	if m.fallback.CompareAndSwap(false, true) {

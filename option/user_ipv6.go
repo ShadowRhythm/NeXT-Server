@@ -13,9 +13,10 @@ type UserIPv6Options struct {
 // UserIPv6HealthCheckOptions probes the derived IPv6 outbound periodically and
 // falls back to the primary node dialer when it becomes unreachable.
 type UserIPv6HealthCheckOptions struct {
-	Disabled  bool               `json:"disabled,omitempty"`
-	Interval  badoption.Duration `json:"interval,omitempty"`
-	Timeout   badoption.Duration `json:"timeout,omitempty"`
-	Targets   []string           `json:"targets,omitempty"`
-	NotifyURL string             `json:"notify_url,omitempty"`
+	Disabled         bool               `json:"disabled,omitempty"`
+	Interval         badoption.Duration `json:"interval,omitempty"`
+	Timeout          badoption.Duration `json:"timeout,omitempty"`
+	FailureThreshold int                `json:"failure_threshold,omitempty"`
+	Targets          []string           `json:"targets,omitempty"`
+	NotifyURL        string             `json:"notify_url,omitempty"`
 }
