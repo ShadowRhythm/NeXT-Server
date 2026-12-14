@@ -208,6 +208,11 @@ func (s *Server) userIPv6Status() string {
 	if s.userIPv6 == nil {
 		return ""
 	}
+	// Defer status reporting until the monitor confirms an initial healthy or
+	// fallback state so restarts do not overwrite a panel fallback state with "ok".
+	if s.userIPv6Monitor != nil && !s.userIPv6Monitor.hasStatus() {
+		return ""
+	}
 	if s.userIPv6Monitor != nil && s.userIPv6Monitor.inFallback() {
 		return userIPv6StatusFallback
 	}
@@ -267,6 +272,7 @@ type userIPv6Monitor struct {
 	mainDialer          N.Dialer
 	consecutiveFailures atomic.Int32
 	fallback            atomic.Bool
+	statusKnown         atomic.Bool
 }
 
 func newUserIPv6Monitor(
@@ -305,6 +311,10 @@ func (m *userIPv6Monitor) inFallback() bool {
 	return m != nil && m.fallback.Load()
 }
 
+func (m *userIPv6Monitor) hasStatus() bool {
+	return m != nil && m.statusKnown.Load()
+}
+
 func (m *userIPv6Monitor) nextInterval() time.Duration {
 	if m.inFallback() && m.interval > defaultUserIPv6RecoveryInterval {
 		return defaultUserIPv6RecoveryInterval
@@ -335,7 +345,9 @@ func (m *userIPv6Monitor) run(loops *sync.WaitGroup) {
 
 func (m *userIPv6Monitor) markHealthy() {
 	m.consecutiveFailures.Store(0)
-	if m.fallback.CompareAndSwap(true, false) {
+	recovered := m.fallback.CompareAndSwap(true, false)
+	m.statusKnown.Store(true)
+	if recovered {
 		m.logger.Warn("user_ipv6 outbound recovered, resuming per-user IPv6 (prefix=", m.prefix, ")")
 		m.sendNotification(true, "")
 	}
@@ -386,7 +398,9 @@ func (m *userIPv6Monitor) checkOnce() {
 		m.logger.Warn("user_ipv6 probe failed (", failures, "/", m.failureThreshold, "), rechecking in ", m.nextInterval(), " (prefix=", m.prefix, "): ", probeErr)
 		return
 	}
-	if m.fallback.CompareAndSwap(false, true) {
+	triggered := m.fallback.CompareAndSwap(false, true)
+	m.statusKnown.Store(true)
+	if triggered {
 		m.logger.Error("user_ipv6 outbound unreachable, falling back to primary dialer (prefix=", m.prefix, "): ", probeErr)
 		m.sendNotification(false, probeErr.Error())
 	}

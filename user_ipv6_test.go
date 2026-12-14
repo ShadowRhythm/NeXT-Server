@@ -446,6 +446,11 @@ func TestUserIPv6MonitorFallbackAndRecovery(t *testing.T) {
 	user := newUserState(ctx, 42)
 	user.setDialer(probeDialer)
 
+	// When health checks are disabled (no monitor), status defaults to "ok".
+	if got := server.userIPv6Status(); got != userIPv6StatusOK {
+		t.Fatalf("expected %q when monitor disabled, got %q", userIPv6StatusOK, got)
+	}
+
 	mon := newUserIPv6Monitor(
 		ctx,
 		logger,
@@ -463,6 +468,19 @@ func TestUserIPv6MonitorFallbackAndRecovery(t *testing.T) {
 	)
 	mon.retryDelay = time.Millisecond
 	server.userIPv6Monitor = mon
+
+	// Before the first probe completes, status is omitted rather than falsely reporting "ok".
+	if got := server.userIPv6Status(); got != "" {
+		t.Fatalf("expected empty status before initial probe, got %q", got)
+	}
+
+	// Single failure on startup keeps status omitted while pending confirmation.
+	probeDialer.fail.Store(true)
+	mon.checkOnce()
+	if mon.inFallback() || mon.consecutiveFailures.Load() != 1 || server.userIPv6Status() != "" {
+		t.Fatalf("expected empty status during startup failure debounce, got fallback=%v failures=%d status=%q", mon.inFallback(), mon.consecutiveFailures.Load(), server.userIPv6Status())
+	}
+	probeDialer.fail.Store(false)
 
 	// Healthy initially.
 	mon.checkOnce()
