@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
 
@@ -214,14 +215,53 @@ var streamP2PSniffers = []sniff.StreamSniffer{
 
 var packetSniffers = []sniff.PacketSniffer{
 	sniff.QUICClientHello,
-	sniff.DomainNameQuery,
-	sniff.UTP,
+	sniffUTP,
 	sniff.UDPTracker,
+	sniff.DomainNameQuery,
 }
 
 var packetP2PSniffers = []sniff.PacketSniffer{
-	sniff.UTP,
+	sniffUTP,
 	sniff.UDPTracker,
+}
+
+// sniffUTP validates the full uTP extension chain before delegating to
+// sing-box's sniff.UTP. sing-box v1.14.10 does not verify that extension 2
+// (extension bits) carries exactly 8 bytes as required by libutp, does not
+// check the initial extension ID, and bytes.Reader.Seek does not reject
+// lengths extending past the end of the packet. Remove once upstream sing-box
+// enforces extension length and bounds checks.
+func sniffUTP(ctx context.Context, metadata *boxAdapter.InboundContext, packet []byte) error {
+	if len(packet) < 20 {
+		return os.ErrInvalid
+	}
+	version := packet[0] & 0x0F
+	packetType := packet[0] >> 4
+	if version != 1 || packetType > 4 {
+		return os.ErrInvalid
+	}
+	extension := packet[1]
+	offset := 20
+	for extension != 0 {
+		if extension > 0x04 || offset+2 > len(packet) {
+			return os.ErrInvalid
+		}
+		nextExtension := packet[offset]
+		length := int(packet[offset+1])
+		offset += 2
+		if nextExtension > 0x04 {
+			return os.ErrInvalid
+		}
+		if extension == 2 && length != 8 {
+			return os.ErrInvalid
+		}
+		if offset+length > len(packet) {
+			return os.ErrInvalid
+		}
+		offset += length
+		extension = nextExtension
+	}
+	return sniff.UTP(ctx, metadata, packet)
 }
 
 // inspectStream peeks at the first payload and refuses the connection when a

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"github.com/The-NeXT-Project/NeXT-Server/constant"
 	"github.com/The-NeXT-Project/NeXT-Server/option"
 
+	boxAdapter "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json"
@@ -195,5 +197,193 @@ func TestFloodDefaultAllowsRetryingApps(t *testing.T) {
 		if err = guard.admit(context.Background(), user, N.NetworkTCP, api); err != nil {
 			t.Fatal("connection ", i+1, ": ", err)
 		}
+	}
+}
+
+type singlePacketConn struct {
+	N.PacketConn
+	payload     []byte
+	destination M.Socksaddr
+}
+
+func (c *singlePacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	if _, err := buffer.Write(c.payload); err != nil {
+		return M.Socksaddr{}, err
+	}
+	return c.destination, nil
+}
+
+func TestInspectPacketUTP(t *testing.T) {
+	sdrProbe := make([]byte, 1300)
+	sdrProbe[0] = 0x01
+	sdrProbe[1] = 0x02
+	copy(sdrProbe[2:], "sdping")
+	sdrProbe[20] = 0x00
+	sdrProbe[21] = 0xaa
+
+	truncExtHeader := make([]byte, 21)
+	truncExtHeader[0] = 0x01
+	truncExtHeader[1] = 0x02
+
+	truncExtData := make([]byte, 25)
+	truncExtData[0] = 0x01
+	truncExtData[1] = 0x02
+	truncExtData[20] = 0x00
+	truncExtData[21] = 0x08
+
+	badChainedExt2 := make([]byte, 36)
+	badChainedExt2[0] = 0x01
+	badChainedExt2[1] = 0x01
+	badChainedExt2[20] = 0x02
+	badChainedExt2[21] = 0x04
+	badChainedExt2[26] = 0x00
+	badChainedExt2[27] = 0x03
+
+	truncChainedExt2 := make([]byte, 30)
+	truncChainedExt2[0] = 0x01
+	truncChainedExt2[1] = 0x01
+	truncChainedExt2[20] = 0x02
+	truncChainedExt2[21] = 0x04
+	truncChainedExt2[26] = 0x00
+	truncChainedExt2[27] = 0x08
+
+	badInitialExt := make([]byte, 24)
+	badInitialExt[0] = 0x01
+	badInitialExt[1] = 0x05
+
+	validSYN := make([]byte, 20)
+	validSYN[0] = 0x41
+
+	validSYNExt2 := make([]byte, 30)
+	validSYNExt2[0] = 0x41
+	validSYNExt2[1] = 0x02
+	validSYNExt2[20] = 0x00
+	validSYNExt2[21] = 0x08
+
+	validDATA := make([]byte, 40)
+	validDATA[0] = 0x01
+
+	validChainedDATA := make([]byte, 48)
+	validChainedDATA[0] = 0x01
+	validChainedDATA[1] = 0x01
+	validChainedDATA[20] = 0x02
+	validChainedDATA[21] = 0x04
+	validChainedDATA[26] = 0x00
+	validChainedDATA[27] = 0x08
+
+	udpTracker := []byte{0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0, 0x78, 0xe9, 0x05, 0x60}
+	dhtQuery := []byte("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe")
+	kadPing := []byte{0xe4, 0x01}
+
+	testCases := []struct {
+		name       string
+		payload    []byte
+		wantRefuse bool
+		wantRuleID int
+	}{
+		{name: "sdr_probe_ext2_len_170", payload: sdrProbe},
+		{name: "truncated_ext_header", payload: truncExtHeader},
+		{name: "truncated_ext2_data", payload: truncExtData},
+		{name: "bad_chained_ext2_len", payload: badChainedExt2},
+		{name: "truncated_chained_ext2", payload: truncChainedExt2},
+		{name: "invalid_initial_ext", payload: badInitialExt},
+		{name: "valid_utp_syn", payload: validSYN, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+		{name: "valid_utp_syn_ext2", payload: validSYNExt2, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+		{name: "valid_utp_data", payload: validDATA, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+		{name: "valid_utp_data_chained_ext", payload: validChainedDATA, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+		{name: "udp_tracker", payload: udpTracker, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+		{name: "dht_query", payload: dhtQuery, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+		{name: "kad_ping", payload: kadPing, wantRefuse: true, wantRuleID: constant.DefaultP2PRuleID},
+	}
+
+	dest := M.ParseSocksaddrHostPort("155.133.227.35", 27034)
+	for _, auditEnabled := range []bool{false, true} {
+		mode := "audit_off"
+		if auditEnabled {
+			mode = "audit_on"
+		}
+		t.Run(mode, func(t *testing.T) {
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					aud := newAuditor()
+					if auditEnabled {
+						aud.setRules([]adapter.DetectRule{{
+							ID:     99,
+							Type:   adapter.DetectRuleTypePlain,
+							Regexp: regexp.MustCompile(`^nextserver-abuse-p2p$`),
+						}})
+					}
+					guard, err := newAbuseGuard(nil, log.NewNOPFactory().Logger(), aud)
+					if err != nil {
+						t.Fatal(err)
+					}
+					server := &Server{
+						logger:  log.NewNOPFactory().Logger(),
+						auditor: aud,
+						abuse:   guard,
+					}
+					user := newUserState(context.Background(), 97)
+					var metadata boxAdapter.InboundContext
+					cached, err := server.inspectPacket(context.Background(), &singlePacketConn{
+						payload:     tc.payload,
+						destination: dest,
+					}, &metadata, user)
+					if tc.wantRefuse {
+						if err == nil {
+							t.Fatalf("expected packet to be refused")
+						}
+						logs := aud.collect()
+						if len(logs) != 1 || logs[0].UserID != 97 || logs[0].RuleID != tc.wantRuleID {
+							t.Fatalf("detect logs = %+v, want user=97 rule=%d", logs, tc.wantRuleID)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("unexpected refusal: %v", err)
+					}
+					if logs := aud.collect(); len(logs) != 0 {
+						t.Fatalf("unexpected detect logs: %+v", logs)
+					}
+					readBuf := buf.NewPacket()
+					defer readBuf.Release()
+					gotDest, err := cached.ReadPacket(readBuf)
+					if err != nil {
+						t.Fatalf("read cached packet: %v", err)
+					}
+					if gotDest != dest || !bytes.Equal(readBuf.Bytes(), tc.payload) {
+						t.Fatalf("cached packet mismatch: dest=%v len=%d (want %v len=%d)", gotDest, readBuf.Len(), dest, len(tc.payload))
+					}
+				})
+			}
+		})
+	}
+
+	// Verify normal panel detect rule still triggers on a non-uTP SDR-style packet.
+	aud := newAuditor()
+	aud.setRules([]adapter.DetectRule{{
+		ID:     42,
+		Type:   adapter.DetectRuleTypePlain,
+		Regexp: regexp.MustCompile(`sdping`),
+	}})
+	guard, err := newAbuseGuard(nil, log.NewNOPFactory().Logger(), aud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{
+		logger:  log.NewNOPFactory().Logger(),
+		auditor: aud,
+		abuse:   guard,
+	}
+	var metadata boxAdapter.InboundContext
+	_, err = server.inspectPacket(context.Background(), &singlePacketConn{
+		payload:     sdrProbe,
+		destination: dest,
+	}, &metadata, newUserState(context.Background(), 97))
+	if err == nil {
+		t.Fatal("expected panel detect rule 42 to block packet")
+	}
+	logs := aud.collect()
+	if len(logs) != 1 || logs[0].RuleID != 42 {
+		t.Fatalf("detect logs = %+v, want rule 42", logs)
 	}
 }
