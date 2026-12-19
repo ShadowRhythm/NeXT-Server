@@ -600,6 +600,7 @@ func TestProtocols(t *testing.T) {
 }
 
 func TestWrongCredentialRejected(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port := freePort(t)
 	_, panelServer := newFakePanel(t, 14, map[string]any{"offset_port_node": port, "host": "node.example.com"}, testUsers())
@@ -620,6 +621,7 @@ func TestWrongCredentialRejected(t *testing.T) {
 }
 
 func TestDetectRuleBlocksAndReports(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port := freePort(t)
 	panel, panelServer := newFakePanel(t, 11, map[string]any{"offset_port_node": port}, testUsers())
@@ -659,6 +661,7 @@ func TestDetectRuleBlocksAndReports(t *testing.T) {
 }
 
 func TestRemovedUserIsDisconnected(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port := freePort(t)
 	panel, panelServer := newFakePanel(t, 14, map[string]any{"offset_port_node": port, "host": "node.example.com"}, testUsers())
@@ -705,6 +708,7 @@ func TestRemovedUserIsDisconnected(t *testing.T) {
 // under the same report ID and recognized, not merged into the next batch
 // and billed twice.
 func TestLostReportAnswerIsNotBilledTwice(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port := freePort(t)
 	panel, panelServer := newFakePanel(t, 11, map[string]any{"offset_port_node": port}, testUsers())
@@ -728,6 +732,7 @@ func TestLostReportAnswerIsNotBilledTwice(t *testing.T) {
 }
 
 func TestOutOfBandwidthStopsUsers(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port := freePort(t)
 	panel, panelServer := newFakePanel(t, 11, map[string]any{"offset_port_node": port}, testUsers())
@@ -767,6 +772,7 @@ func TestOutOfBandwidthStopsUsers(t *testing.T) {
 }
 
 func TestSpeedLimit(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port := freePort(t)
 	users := testUsers()
@@ -785,6 +791,7 @@ func TestSpeedLimit(t *testing.T) {
 }
 
 func TestListenerRestartKeepsUsers(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	port, newPort := freePort(t), freePort(t)
 	panel, panelServer := newFakePanel(t, 11, map[string]any{"offset_port_node": port}, testUsers())
@@ -842,6 +849,7 @@ func proxyRelay(t *testing.T, target int, source string) int {
 }
 
 func TestProxyProtocol(t *testing.T) {
+	t.Parallel()
 	tcpEcho, _ := startEcho(t)
 	for _, testCase := range []struct {
 		name    string
