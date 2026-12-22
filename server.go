@@ -100,6 +100,7 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 		pullInterval:  time.Duration(options.PullInterval),
 		pushInterval:  time.Duration(options.PushInterval),
 	}
+	server.users.logger = logger
 	server.abuse, err = newAbuseGuard(options.Abuse, logger, server.auditor)
 	if err != nil {
 		cancel()
@@ -124,12 +125,12 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 	}
 	server.userIPv6 = userIPv6
 	if userIPv6 != nil {
-		probeDialer, probeErr := server.buildProbeDialer()
-		if probeErr != nil {
-			cancel()
-			return nil, probeErr
-		}
 		if userIPv6.healthCheck.enabled {
+			probeDialer, probeErr := server.buildProbeDialer()
+			if probeErr != nil {
+				cancel()
+				return nil, probeErr
+			}
 			server.userIPv6Monitor = newUserIPv6Monitor(
 				ctx,
 				logger,

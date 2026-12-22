@@ -90,6 +90,7 @@ func run() error {
 	err = server.Start()
 	if err != nil {
 		cancel()
+		_ = server.Close()
 		return E.Cause(err, "start service")
 	}
 	osSignals := make(chan os.Signal, 1)

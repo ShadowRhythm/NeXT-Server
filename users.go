@@ -12,6 +12,7 @@ import (
 	"github.com/The-NeXT-Project/NeXT-Server/common/limit"
 	"github.com/The-NeXT-Project/NeXT-Server/constant"
 
+	"github.com/sagernet/sing/common/logger"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -322,9 +323,10 @@ func (u *userState) activeConnections() int {
 // userTable maps panel user IDs to their state. Lookups are lock-free; updates
 // come only from the pull loop.
 type userTable struct {
-	ctx        context.Context
-	current    atomic.Pointer[map[int]*userState]
-	makeDialer func(userID, epoch int) N.Dialer
+	ctx         context.Context
+	logger      logger.Logger
+	current     atomic.Pointer[map[int]*userState]
+	makeDialer  func(userID, epoch int) N.Dialer
 	dialerDirty atomic.Bool
 
 	access sync.Mutex
@@ -476,6 +478,9 @@ func (t *userTable) restoreTraffic(items []adapter.UserTraffic) {
 			}
 			if state == nil {
 				if len(t.retired) >= maxRetiredUsers {
+					if t.logger != nil {
+						t.logger.Warn("retired user list reached limit ", maxRetiredUsers, ", dropping restored traffic for user ", item.UserID)
+					}
 					continue
 				}
 				// Already dropped from the retired list; keep it reportable.

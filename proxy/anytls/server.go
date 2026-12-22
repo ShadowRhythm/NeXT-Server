@@ -45,6 +45,12 @@ func New(options inbound.NodeOptions) (*Server, error) {
 		router: uot.NewRouter(options.Router, options.Logger),
 	}
 	var err error
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = common.Close(server.tlsConfig)
+		}
+	}()
 	if options.Config.TLS != nil {
 		server.tlsConfig, err = options.NewTLSServer()
 		if err != nil {
@@ -63,6 +69,7 @@ func New(options inbound.NodeOptions) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	succeeded = true
 	return server, nil
 }
 

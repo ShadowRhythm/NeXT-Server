@@ -47,6 +47,12 @@ func New(options inbound.NodeOptions) (*Server, error) {
 		router:    uot.NewRouter(options.Router, options.Logger),
 		tlsConfig: tlsConfig,
 	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = common.Close(server.service, server.tlsConfig)
+		}
+	}()
 	udpTimeout := time.Duration(options.Server.UDPTimeout)
 	if udpTimeout == 0 {
 		udpTimeout = C.UDPTimeout
@@ -69,6 +75,7 @@ func New(options inbound.NodeOptions) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	succeeded = true
 	return server, nil
 }
 

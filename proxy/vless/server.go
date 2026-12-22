@@ -59,6 +59,12 @@ func New(options inbound.NodeOptions) (*Server, error) {
 		flow:   flow,
 	}
 	var err error
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = common.Close(server.transport, server.tlsConfig)
+		}
+	}()
 	server.router, err = options.StreamRouter()
 	if err != nil {
 		return nil, err
@@ -83,6 +89,7 @@ func New(options inbound.NodeOptions) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	succeeded = true
 	return server, nil
 }
 

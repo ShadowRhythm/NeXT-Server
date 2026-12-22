@@ -72,6 +72,9 @@ func newInstance(ctx context.Context, options option.Options, errorReporter repo
 		}
 		server, err := NewServer(ctx, logger, errorReporter, serverOptions)
 		if err != nil {
+			for _, created := range instance.servers {
+				_ = created.Close()
+			}
 			return nil, E.Cause(err, "server[", index, "]")
 		}
 		server.onRestart = instance.requestRestart

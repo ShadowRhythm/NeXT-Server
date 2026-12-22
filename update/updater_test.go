@@ -266,3 +266,25 @@ func TestSHA256ChecksumVerification(t *testing.T) {
 		t.Fatal("expected checksum mismatch error")
 	}
 }
+
+func TestProbeChecksumAssetFollowsRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/asset.tar.gz.sha256":
+			http.Redirect(w, r, "/cdn/asset.tar.gz.sha256", http.StatusFound)
+		case "/cdn/asset.tar.gz.sha256":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	asset, ok := probeChecksumAsset(context.Background(), srv.Client(), srv.URL, "asset.tar.gz")
+	if !ok {
+		t.Fatal("expected probeChecksumAsset to follow 302 redirect and find checksum")
+	}
+	if asset.Name != "asset.tar.gz.sha256" || asset.BrowserDownloadURL != srv.URL+"/asset.tar.gz.sha256" {
+		t.Fatalf("unexpected asset: %+v", asset)
+	}
+}

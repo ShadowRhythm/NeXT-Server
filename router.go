@@ -38,9 +38,11 @@ func (s *Server) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 		s.logRefusal(ctx, user, err)
 		return
 	}
+	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	if s.auditor.enabled() || s.abuse.inspectsPayload() {
 		conn, err = s.inspectStream(ctx, conn, &metadata, user)
 		if err != nil {
+			stopUser()
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			s.logRefusal(ctx, user, err)
 			return
@@ -48,18 +50,21 @@ func (s *Server) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 	}
 	err = s.resolve(ctx, &metadata)
 	if err != nil {
+		stopUser()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		s.logger.DebugContext(ctx, err)
 		return
 	}
 	err = s.checkDestination(&metadata)
 	if err != nil {
+		stopUser()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
 		return
 	}
 	ipCtx, done, err := user.open(metadata.Source.Addr)
 	if err != nil {
+		stopUser()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
 		return
@@ -68,7 +73,8 @@ func (s *Server) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 		conn = limiter.Conn(user.ctx, conn)
 	}
 	conn = bufio.NewInt64CounterConn(conn, user.uploadCounters, user.downloadCounters)
-	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
+	stopUser()
+	stopUser = context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	stopIP := context.AfterFunc(ipCtx, func() { conn.Close() })
 	dialer := s.dialerForUser(user)
 	var watch *dialWatch
@@ -101,9 +107,11 @@ func (s *Server) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 		s.logRefusal(ctx, user, err)
 		return
 	}
+	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	if s.auditor.enabled() || s.abuse.inspectsPacketPayload() {
 		conn, err = s.inspectPacket(ctx, conn, &metadata, user)
 		if err != nil {
+			stopUser()
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			if !E.IsClosedOrCanceled(err) {
 				s.logRefusal(ctx, user, err)
@@ -113,18 +121,21 @@ func (s *Server) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	}
 	err = s.resolve(ctx, &metadata)
 	if err != nil {
+		stopUser()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		s.logger.DebugContext(ctx, err)
 		return
 	}
 	err = s.checkDestination(&metadata)
 	if err != nil {
+		stopUser()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
 		return
 	}
 	ipCtx, done, err := user.open(metadata.Source.Addr)
 	if err != nil {
+		stopUser()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
 		return
@@ -136,7 +147,8 @@ func (s *Server) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 		conn = limiter.PacketConn(user.ctx, conn)
 	}
 	conn = bufio.NewInt64CounterPacketConn(conn, user.uploadCounters, nil, user.downloadCounters, nil)
-	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
+	stopUser()
+	stopUser = context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	stopIP := context.AfterFunc(ipCtx, func() { conn.Close() })
 	s.connections.NewPacketConnection(ctx, s.dialerForUser(user), conn, metadata, func(err error) {
 		stopIP()

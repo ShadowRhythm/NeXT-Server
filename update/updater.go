@@ -254,25 +254,37 @@ func fetchLatestReleaseFromRedirect(ctx context.Context, repo, webURL, network s
 		Name:               tagged,
 		BrowserDownloadURL: baseURL + "/" + tagged,
 	}}
-	for _, candidate := range []string{tagged + ".sha256", "checksums.txt"} {
-		candidateURL := baseURL + "/" + candidate
-		if headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, candidateURL, nil); err == nil {
-			if headResp, err := client.Do(headReq); err == nil {
-				_ = headResp.Body.Close()
-				if headResp.StatusCode == http.StatusOK {
-					assets = append(assets, ghAsset{
-						Name:               candidate,
-						BrowserDownloadURL: candidateURL,
-					})
-					break
-				}
-			}
-		}
+	probeClient := newUpdateClient(network, stallTimeout)
+	defer probeClient.CloseIdleConnections()
+	if checksumAsset, ok := probeChecksumAsset(ctx, probeClient, baseURL, tagged); ok {
+		assets = append(assets, checksumAsset)
 	}
 	return &ghRelease{
 		TagName: tag,
 		Assets:  assets,
 	}, nil
+}
+
+func probeChecksumAsset(ctx context.Context, client *http.Client, baseURL, taggedAsset string) (ghAsset, bool) {
+	for _, candidate := range []string{taggedAsset + ".sha256", "checksums.txt"} {
+		candidateURL := baseURL + "/" + candidate
+		headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, candidateURL, nil)
+		if err != nil {
+			continue
+		}
+		headResp, err := client.Do(headReq)
+		if err != nil {
+			continue
+		}
+		_ = headResp.Body.Close()
+		if headResp.StatusCode == http.StatusOK {
+			return ghAsset{
+				Name:               candidate,
+				BrowserDownloadURL: candidateURL,
+			}, true
+		}
+	}
+	return ghAsset{}, false
 }
 
 // findAsset returns the download URL and whether it is a .tar.gz archive.
@@ -503,7 +515,7 @@ func extractBinaryFromTarGz(r io.Reader, dst io.Writer) error {
 			continue
 		}
 		base := filepath.Base(hdr.Name)
-		if base == "next-server" || strings.HasPrefix(base, "next-server") && !strings.Contains(base, ".") {
+		if base == "next-server" || (strings.HasPrefix(base, "next-server-") && !strings.Contains(base, ".")) {
 			n, err := io.Copy(dst, io.LimitReader(tr, maxBinarySize+1))
 			if err != nil {
 				return err
@@ -554,6 +566,10 @@ func copyReplace(src, dst string) error {
 			tmp.Close()
 			return err
 		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return err
+		}
 		if err := tmp.Close(); err != nil {
 			return err
 		}
@@ -563,15 +579,20 @@ func copyReplace(src, dst string) error {
 		}
 	}
 
-	// 2. If creating temp in dstDir or rename fails, remove dst first (unlink avoids ETXTBSY on running binary)
-	// Backup to dst.old first so we don't lose the binary if copy fails.
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	// 2. If creating temp in dstDir or rename fails, back up dst first (unlink avoids ETXTBSY on running binary)
 	backup := dst + ".old"
 	_ = os.Remove(backup)
 	hasBackup := false
 	if err := os.Rename(dst, backup); err == nil {
 		hasBackup = true
-	} else {
-		_ = os.Remove(dst)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 
 	restoreBackup := func() {
@@ -579,13 +600,6 @@ func copyReplace(src, dst string) error {
 			_ = os.Rename(backup, dst)
 		}
 	}
-
-	in, err := os.Open(src)
-	if err != nil {
-		restoreBackup()
-		return err
-	}
-	defer in.Close()
 
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
 	if err != nil {

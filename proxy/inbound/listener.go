@@ -131,7 +131,9 @@ func isTFOUnsupported(err error) bool {
 
 // ServeTCP accepts on tcpListener until it is closed.
 func (l *Listener) ServeTCP(tcpListener net.Listener, handler ConnectionHandler) {
+	l.serving.Add(1)
 	go func() {
+		defer l.serving.Done()
 		var acceptDelay time.Duration
 		for {
 			conn, err := tcpListener.Accept()
@@ -163,5 +165,7 @@ func (l *Listener) ServeTCP(tcpListener net.Listener, handler ConnectionHandler)
 }
 
 func (l *Listener) Close() error {
-	return common.Close(l.listener)
+	err := common.Close(l.listener)
+	l.serving.Wait()
+	return err
 }
