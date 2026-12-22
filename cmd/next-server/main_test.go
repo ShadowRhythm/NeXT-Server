@@ -124,3 +124,33 @@ func TestEnsureMasqueradeInConfig(t *testing.T) {
 		t.Fatalf("expected server[2] explicit null masquerade preserved, got ok=%v v=%v", ok, v)
 	}
 }
+
+func TestEnsureAbusePreservesModeAndSkipsNonHysteria2Masquerade(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "config.json")
+	initial := `{"servers":[{"url":"https://panel.example.com","key":"k","type":"vmess"}]}`
+	if err := os.WriteFile(configPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ensureAbuseInConfig(configPath)
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected file mode 0600 preserved, got %o", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Servers []map[string]any `json:"servers"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parsed.Servers[0]["masquerade"]; ok {
+		t.Fatalf("expected non-hysteria2 server not to get masquerade, got %v", parsed.Servers[0]["masquerade"])
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
@@ -55,12 +56,14 @@ type Server struct {
 	pushInterval time.Duration
 	loops        sync.WaitGroup
 	onRestart    func()
+	upgrading    atomic.Bool
 
 	// Owned by the pull loop once started.
 	nodeConfig    *adapter.NodeConfig
 	runningConfig *adapter.NodeConfig
 	nodeServer    adapter.NodeServer
 	userList      []adapter.User
+	usersDirty    bool
 
 	// Owned by the push loop once started, and by Close after it.
 	lastPush   time.Time
@@ -231,7 +234,10 @@ func (s *Server) Start() error {
 		s.loops.Add(1)
 		go s.userIPv6Monitor.run(&s.loops)
 	}
+	s.loops.Add(1)
 	go func() {
+		defer s.loops.Done()
+		defer s.reporter.Recover()
 		hb, err := s.api.Heartbeat(s.ctx, adapter.HeartbeatRequest{
 			OnlineUsers:    0,
 			UserIPv6Prefix: s.userIPv6Prefix(),
@@ -269,13 +275,13 @@ func (s *Server) Close() error {
 	flushGroup.Add(2)
 	go func() {
 		defer flushGroup.Done()
-		if reportErr := s.traffic.flush(ctx); reportErr != nil {
+		if reportErr := s.traffic.forceFlush(ctx); reportErr != nil {
 			trafficErr = E.Cause(reportErr, "report final traffic")
 		}
 	}()
 	go func() {
 		defer flushGroup.Done()
-		if reportErr := s.detectLogs.flush(ctx); reportErr != nil {
+		if reportErr := s.detectLogs.forceFlush(ctx); reportErr != nil {
 			detectLogErr = E.Cause(reportErr, "report final detect logs")
 		}
 	}()
@@ -360,6 +366,7 @@ func (s *Server) pullOnce() {
 		if users != nil {
 			s.users.update(users, s.nodeConfig.SpeedLimit)
 			s.userList = users
+			s.usersDirty = true
 		}
 		s.logError("update node server", s.syncNodeServer())
 		return
@@ -367,6 +374,10 @@ func (s *Server) pullOnce() {
 	s.logError("update node server", s.syncNodeServer())
 	if users != nil {
 		s.applyUsers(users)
+	} else if s.usersDirty {
+		s.applyUsers(s.userList)
+	} else if s.users.needsDialerRetry() {
+		s.users.update(s.userList, s.nodeConfig.SpeedLimit)
 	}
 }
 
@@ -421,6 +432,7 @@ func (s *Server) syncNodeServer() error {
 	}
 	s.nodeServer = nodeServer
 	s.runningConfig = config
+	s.usersDirty = false
 	s.logger.Info(config.Type, " server started on port ", config.ListenPort, " with ", len(s.userList), " users")
 	return nil
 }
@@ -443,13 +455,16 @@ func (s *Server) applyUsers(users []adapter.User) {
 	s.users.update(users, s.nodeConfig.SpeedLimit)
 	s.userList = users
 	if s.nodeServer == nil {
+		s.usersDirty = true
 		return
 	}
 	err := s.nodeServer.UpdateUsers(users)
 	if err != nil {
+		s.usersDirty = true
 		s.logError("update users", err)
 		return
 	}
+	s.usersDirty = false
 	s.logger.Info("serving ", len(users), " users")
 }
 
@@ -478,9 +493,7 @@ func (s *Server) pushOnce() {
 	s.applyKickIPs(hb.KickIPs)
 	online = filterKickedOnline(online, hb.KickIPs)
 	if hb.Upgrade {
-		if s.triggerUpgrade() {
-			return
-		}
+		s.triggerUpgrade()
 	} else if hb.Restart {
 		s.triggerRestart()
 		return
@@ -544,22 +557,38 @@ func filterKickedOnline(online []adapter.UserOnline, kickIPs []adapter.UserKickI
 	return filtered
 }
 
-// triggerUpgrade downloads the latest release and replaces the running binary,
-// then requests a graceful shutdown so the process manager (systemd) restarts
-// it with the new binary after flushing final reports.
-func (s *Server) triggerUpgrade() bool {
-	s.logger.Info("upgrade requested by panel, downloading latest release...")
-	if err := update.Do(s.ctx, "ShadowRhythm/NeXT-Server"); err != nil {
-		if errors.Is(err, update.ErrInProgress) {
-			s.logger.Info("upgrade already in progress, skipping duplicate request")
-			return false
-		}
-		s.logger.Error("upgrade failed: ", err)
-		return false
+// triggerUpgrade downloads the latest release and replaces the running binary
+// in a tracked background goroutine, then requests a graceful shutdown so the
+// process manager (systemd) restarts it with the new binary after flushing
+// final reports.
+func (s *Server) triggerUpgrade() {
+	if s.ctx.Err() != nil {
+		return
 	}
-	s.logger.Info("upgrade complete, restarting gracefully...")
-	s.requestRestart()
-	return true
+	if !s.upgrading.CompareAndSwap(false, true) {
+		s.logger.Info("upgrade already in progress, skipping duplicate request")
+		return
+	}
+	s.loops.Add(1)
+	go func() {
+		defer s.loops.Done()
+		defer s.reporter.Recover()
+		defer s.upgrading.Store(false)
+		s.logger.Info("upgrade requested by panel, downloading latest release...")
+		if err := update.Do(s.ctx, "ShadowRhythm/NeXT-Server"); err != nil {
+			if errors.Is(err, update.ErrInProgress) {
+				s.logger.Info("upgrade already in progress, skipping duplicate request")
+				return
+			}
+			s.logError("upgrade failed", err)
+			return
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		s.logger.Info("upgrade complete, restarting gracefully...")
+		s.requestRestart()
+	}()
 }
 
 // triggerRestart requests a graceful shutdown so systemd restarts the process

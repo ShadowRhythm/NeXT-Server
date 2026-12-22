@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/net/http2"
 )
 
@@ -372,5 +373,143 @@ func TestConnectionErrorsAreNotReported(t *testing.T) {
 	logger.Error("tcp listener closed: ", errors.New("accept: too many open files"))
 	if len(captured.messages) != 1 || captured.messages[0] != "tcp listener closed: accept: too many open files" {
 		t.Fatal("reported: ", captured.messages)
+	}
+}
+
+func TestUserTableRetriesFailedDialerAndKeepsPrevious(t *testing.T) {
+	table := newUserTable(context.Background())
+	var (
+		failBuild bool
+		calls     int
+		lastEpoch int
+	)
+	table.makeDialer = func(userID, epoch int) N.Dialer {
+		calls++
+		lastEpoch = epoch
+		if failBuild {
+			return nil
+		}
+		return N.SystemDialer
+	}
+
+	// Initial failure with epoch=0 marks dialer dirty and is retried on next update.
+	failBuild = true
+	table.update([]adapter.User{{ID: 1, IPv6Epoch: 0}}, 0)
+	if !table.needsDialerRetry() || table.get(1).getDialer() != nil {
+		t.Fatalf("expected dirty dialer after initial failure, dirty=%v dialer=%v", table.needsDialerRetry(), table.get(1).getDialer())
+	}
+
+	// Retry succeeds.
+	failBuild = false
+	table.update([]adapter.User{{ID: 1, IPv6Epoch: 0}}, 0)
+	if table.needsDialerRetry() || table.get(1).getDialer() == nil {
+		t.Fatalf("expected dialer ready after retry, dirty=%v dialer=%v", table.needsDialerRetry(), table.get(1).getDialer())
+	}
+
+	// Rotation failure preserves existing dialer and epoch, and retries next update.
+	prevDialer := table.get(1).getDialer()
+	failBuild = true
+	table.update([]adapter.User{{ID: 1, IPv6Epoch: 2}}, 0)
+	state := table.get(1)
+	if state.getDialer() != prevDialer || state.ipv6Epoch != 0 || !table.needsDialerRetry() {
+		t.Fatalf("expected previous dialer/epoch preserved on failed rotation: epoch=%d dirty=%v", state.ipv6Epoch, table.needsDialerRetry())
+	}
+
+	failBuild = false
+	callsBefore := calls
+	table.update([]adapter.User{{ID: 1, IPv6Epoch: 2}}, 0)
+	if calls != callsBefore+1 || lastEpoch != 2 || table.get(1).ipv6Epoch != 2 || table.needsDialerRetry() {
+		t.Fatalf("expected rotation retried and applied: calls=%d/%d epoch=%d dirty=%v", calls, callsBefore+1, table.get(1).ipv6Epoch, table.needsDialerRetry())
+	}
+}
+
+func TestUserOpenAtDoesNotEvictOpeningIP(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	state := newUserState(context.Background(), 1)
+	state.setIPLimit(1)
+
+	ip1 := netip.MustParseAddr("1.1.1.1")
+	ip2 := netip.MustParseAddr("2.2.2.2")
+
+	ctx1, done1, err := state.openAt(ip1, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done1() // ip1 is now idle (active == 0)
+
+	// Raise limit temporarily so both IPs coexist, then lower internal limit without evicting via direct write
+	// to reproduce the race where openAt sees len(u.ips) > limit while reopening idle ip1.
+	state.access.Lock()
+	state.ipLimit = 2
+	state.access.Unlock()
+	ctx2, done2, err := state.openAt(ip2, base.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done2()
+
+	state.access.Lock()
+	state.ipLimit = 1
+	state.access.Unlock()
+
+	ctx1Reopen, done1Reopen, err := state.openAt(ip1, base.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done1Reopen()
+
+	if ctx1Reopen.Err() != nil {
+		t.Fatal("openAt evicted the IP it was opening")
+	}
+	if ctx1.Err() != nil {
+		t.Fatal("existing activity context for opening IP should remain valid")
+	}
+	if ctx2.Err() == nil {
+		t.Fatal("expected other IP to be evicted when over capacity")
+	}
+}
+
+func TestUserTableUpdatePrunesRetiredUsers(t *testing.T) {
+	table := newUserTable(context.Background())
+	table.update([]adapter.User{{ID: 1}, {ID: 2}}, 0)
+	table.get(2).upload.Add(100)
+
+	// Removing user 1 (idle, 0 traffic) prunes it immediately during update;
+	// user 2 (unsent traffic) is kept until collected.
+	table.update(nil, 0)
+	table.access.Lock()
+	retiredCount := len(table.retired)
+	table.access.Unlock()
+	if retiredCount != 1 {
+		t.Fatalf("expected 1 retired user kept (with traffic), got %d", retiredCount)
+	}
+
+	table.collectTraffic()
+	table.update([]adapter.User{{ID: 3}}, 0)
+	table.access.Lock()
+	retiredCount = len(table.retired)
+	table.access.Unlock()
+	if retiredCount != 0 {
+		t.Fatalf("expected retired list pruned to 0, got %d", retiredCount)
+	}
+}
+
+func TestUserTableRestoreTrafficMultipleRetired(t *testing.T) {
+	table := newUserTable(context.Background())
+	table.update([]adapter.User{{ID: 10}, {ID: 20}}, 0)
+	table.get(10).upload.Add(1)
+	table.get(20).upload.Add(2)
+	table.update(nil, 0) // Both move to retired.
+	table.collectTraffic()
+
+	table.restoreTraffic([]adapter.UserTraffic{
+		{UserID: 10, Upload: 5},
+		{UserID: 20, Download: 7},
+		{UserID: 30, Upload: 9},
+		{UserID: 30, Download: 4},
+	})
+	traffic := trafficOf(table.collectTraffic())
+	if traffic[10] != [2]int64{5, 0} || traffic[20] != [2]int64{0, 7} || traffic[30] != [2]int64{9, 4} {
+		t.Fatalf("unexpected restored traffic: %+v", traffic)
 	}
 }

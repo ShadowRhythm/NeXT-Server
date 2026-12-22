@@ -23,6 +23,9 @@ var privatePrefixes = []netip.Prefix{
 	// Carrier-grade NAT, which Tailscale uses too.
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("255.255.255.255/32"),
+	// NAT64 well-known prefix (RFC 6052) and 6to4 (RFC 3056), which can embed private IPv4 addresses.
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("2002::/16"),
 }
 
 // privateAddress reports whether addr is the node itself or a network only

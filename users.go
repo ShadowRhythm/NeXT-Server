@@ -37,13 +37,14 @@ type userState struct {
 	uploadCounters   []*atomic.Int64
 	downloadCounters []*atomic.Int64
 	// limiter is nil when neither the user nor the node has a speed limit.
-	limiter    atomic.Pointer[limit.Limiter]
-	speedLimit atomic.Uint64
-	ipLimit    atomic.Int64
-	dialer     atomic.Pointer[userDialer]
-	ipv6Epoch  int // Owned by userTable.update.
+	limiter         atomic.Pointer[limit.Limiter]
+	speedLimit      atomic.Uint64
+	dialer          atomic.Pointer[userDialer]
+	ipv6Epoch       int  // Owned by userTable.update.
+	ipv6DialerDirty bool // Owned by userTable.update.
 
 	access    sync.Mutex
+	ipLimit   int
 	ips       map[netip.Addr]*ipActivity
 	cooldowns map[netip.Addr]time.Time
 	seq       uint64
@@ -124,12 +125,12 @@ func (u *userState) setIPLimit(limit int) {
 	if limit < 0 {
 		limit = 0
 	}
-	u.ipLimit.Store(int64(limit))
+	u.access.Lock()
+	u.ipLimit = limit
 	if limit > 0 {
-		u.access.Lock()
-		u.evictToCapacityLocked(limit, time.Now(), constant.DefaultIPLimitCooldown)
-		u.access.Unlock()
+		u.evictToCapacityLocked(limit, time.Now(), constant.DefaultIPLimitCooldown, netip.Addr{})
 	}
+	u.access.Unlock()
 }
 
 func newIPActivity(parent context.Context, now time.Time, seq uint64) *ipActivity {
@@ -161,11 +162,14 @@ func isMoreEvictable(candidate, current *ipActivity) bool {
 	return candidate.seq < current.seq
 }
 
-func (u *userState) evictToCapacityLocked(maxExisting int, now time.Time, cooldown time.Duration) {
+func (u *userState) evictToCapacityLocked(maxExisting int, now time.Time, cooldown time.Duration, exclude netip.Addr) {
 	for len(u.ips) > maxExisting {
 		var victimAddr netip.Addr
 		var victim *ipActivity
 		for addr, activity := range u.ips {
+			if exclude.IsValid() && addr == exclude {
+				continue
+			}
 			if victim == nil || isMoreEvictable(activity, victim) {
 				victimAddr = addr
 				victim = activity
@@ -221,10 +225,10 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 	}
 
 	activity := u.ips[address]
-	limit := int(u.ipLimit.Load())
+	limit := u.ipLimit
 	if activity == nil {
 		if limit > 0 {
-			u.evictToCapacityLocked(limit-1, now, constant.DefaultIPLimitCooldown)
+			u.evictToCapacityLocked(limit-1, now, constant.DefaultIPLimitCooldown, address)
 		}
 		u.seq++
 		activity = newIPActivity(u.ctx, now, u.seq)
@@ -233,7 +237,7 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 		}
 		u.ips[address] = activity
 	} else if limit > 0 {
-		u.evictToCapacityLocked(limit, now, constant.DefaultIPLimitCooldown)
+		u.evictToCapacityLocked(limit, now, constant.DefaultIPLimitCooldown, address)
 	}
 
 	activity.active++
@@ -321,12 +325,15 @@ type userTable struct {
 	ctx        context.Context
 	current    atomic.Pointer[map[int]*userState]
 	makeDialer func(userID, epoch int) N.Dialer
+	dialerDirty atomic.Bool
 
 	access sync.Mutex
 	// retired users are no longer served but may still have unreported
 	// traffic from connections that were closing.
 	retired []*userState
 }
+
+const maxRetiredUsers = defaultMaxReportItems
 
 func newUserTable(ctx context.Context) *userTable {
 	table := &userTable{ctx: ctx}
@@ -343,27 +350,47 @@ func (t *userTable) all() map[int]*userState {
 	return *t.current.Load()
 }
 
+func (t *userTable) needsDialerRetry() bool {
+	return t.dialerDirty.Load()
+}
+
 // update applies a new user list. Users that stay keep their counters, and
 // users that leave have their connections closed.
 func (t *userTable) update(users []adapter.User, nodeSpeedLimit uint64) {
 	previous := *t.current.Load()
 	next := make(map[int]*userState, len(users))
+	hasDirtyDialer := false
 	for _, user := range users {
 		state := previous[user.ID]
 		if state == nil {
 			state = newUserState(t.ctx, user.ID)
-			state.ipv6Epoch = user.IPv6Epoch
 			if t.makeDialer != nil {
-				state.setDialer(t.makeDialer(user.ID, user.IPv6Epoch))
+				if d := t.makeDialer(user.ID, user.IPv6Epoch); d != nil {
+					state.ipv6Epoch = user.IPv6Epoch
+					state.ipv6DialerDirty = false
+					state.setDialer(d)
+				} else {
+					state.ipv6DialerDirty = true
+					hasDirtyDialer = true
+				}
+			} else {
+				state.ipv6Epoch = user.IPv6Epoch
 			}
-		} else if t.makeDialer != nil && state.ipv6Epoch != user.IPv6Epoch {
-			state.ipv6Epoch = user.IPv6Epoch
-			state.setDialer(t.makeDialer(user.ID, user.IPv6Epoch))
+		} else if t.makeDialer != nil && (state.ipv6DialerDirty || state.ipv6Epoch != user.IPv6Epoch) {
+			if d := t.makeDialer(user.ID, user.IPv6Epoch); d != nil {
+				state.ipv6Epoch = user.IPv6Epoch
+				state.ipv6DialerDirty = false
+				state.setDialer(d)
+			} else {
+				state.ipv6DialerDirty = true
+				hasDirtyDialer = true
+			}
 		}
 		state.setSpeedLimit(effectiveLimit(nodeSpeedLimit, user.SpeedLimit))
 		state.setIPLimit(user.IPLimit)
 		next[user.ID] = state
 	}
+	t.dialerDirty.Store(hasDirtyDialer)
 	t.current.Store(&next)
 	t.access.Lock()
 	for id, state := range previous {
@@ -372,7 +399,22 @@ func (t *userTable) update(users []adapter.User, nodeSpeedLimit uint64) {
 			t.retired = append(t.retired, state)
 		}
 	}
+	t.pruneRetiredLocked()
 	t.access.Unlock()
+}
+
+func (t *userTable) pruneRetiredLocked() {
+	if len(t.retired) == 0 {
+		return
+	}
+	retired := t.retired[:0]
+	for _, state := range t.retired {
+		if state.upload.Load() != 0 || state.download.Load() != 0 || state.activeConnections() > 0 {
+			retired = append(retired, state)
+		}
+	}
+	clear(t.retired[len(retired):])
+	t.retired = retired
 }
 
 // collectTraffic resets and returns every user's counters, then drops
@@ -407,23 +449,44 @@ func (t *userTable) collectTraffic() []adapter.UserTraffic {
 // a later batch. Only a refused batch comes back: one that failed without an
 // answer may have been recorded, and is sent again as it is (reportOutbox).
 func (t *userTable) restoreTraffic(items []adapter.UserTraffic) {
+	if len(items) == 0 {
+		return
+	}
+	t.access.Lock()
+	defer t.access.Unlock()
+	current := t.all()
+	var retiredByID map[int]*userState
+	retiredIndexed := false
 	for _, item := range items {
-		state := t.get(item.UserID)
+		state := current[item.UserID]
 		if state == nil {
-			t.access.Lock()
-			for _, retired := range t.retired {
-				if retired.id == item.UserID {
-					state = retired
-					break
+			if !retiredIndexed {
+				retiredIndexed = true
+				if len(t.retired) > 0 {
+					retiredByID = make(map[int]*userState, len(t.retired))
+					for _, retired := range t.retired {
+						if _, exists := retiredByID[retired.id]; !exists {
+							retiredByID[retired.id] = retired
+						}
+					}
 				}
 			}
+			if retiredByID != nil {
+				state = retiredByID[item.UserID]
+			}
 			if state == nil {
+				if len(t.retired) >= maxRetiredUsers {
+					continue
+				}
 				// Already dropped from the retired list; keep it reportable.
 				state = newUserState(t.ctx, item.UserID)
 				state.cancel()
 				t.retired = append(t.retired, state)
+				if retiredByID == nil {
+					retiredByID = make(map[int]*userState)
+				}
+				retiredByID[item.UserID] = state
 			}
-			t.access.Unlock()
 		}
 		state.upload.Add(item.Upload)
 		state.download.Add(item.Download)

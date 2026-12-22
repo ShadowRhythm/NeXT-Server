@@ -177,7 +177,6 @@ func (s *signatureSet) refreshURL(ctx context.Context) (bool, error) {
 	default:
 		return false, E.New("HTTP ", response.Status)
 	}
-	s.remote.version = response.Header.Get("ETag")
 	content, err := readLimited(func() (io.ReadCloser, error) { return response.Body, nil })
 	if err != nil {
 		return false, err
@@ -186,6 +185,7 @@ func (s *signatureSet) refreshURL(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	s.remote.version = response.Header.Get("ETag")
 	s.remote.specs = specs
 	return true, nil
 }

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
 	"github.com/The-NeXT-Project/NeXT-Server/api/serverv1"
@@ -49,6 +50,8 @@ func TestReportOutboxResendsAFailedBatchUnchanged(t *testing.T) {
 	table := newUserTable(context.Background())
 	table.update([]adapter.User{{ID: 1}, {ID: 2}}, 0)
 	outbox, sent := trafficOutbox(table, timeout, &serverv1.Error{Status: 504})
+	now := time.Unix(1_700_000_000, 0)
+	outbox.now = func() time.Time { return now }
 	ctx := context.Background()
 
 	table.get(1).upload.Add(5)
@@ -59,12 +62,14 @@ func TestReportOutboxResendsAFailedBatchUnchanged(t *testing.T) {
 		t.Fatal("the failed batch was not kept")
 	}
 	// Traffic that arrives meanwhile waits at its source, and the batch
-	// goes again as it was.
+	// goes again as it was once backoff elapses.
 	table.get(1).upload.Add(7)
 	table.get(2).download.Add(3)
+	now = now.Add(defaultMinBackoff)
 	if outbox.flush(ctx) == nil {
 		t.Fatal("a gateway timeout was not reported")
 	}
+	now = now.Add(2 * defaultMinBackoff)
 	if err := outbox.flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -99,6 +104,8 @@ func TestReportOutboxReturnsARefusedBatch(t *testing.T) {
 		table.update([]adapter.User{{ID: 1}}, 0)
 		refusal := E.Cause(&serverv1.Error{Status: status, Code: "invalid_body"}, "POST /users/traffic")
 		outbox, sent := trafficOutbox(table, refusal)
+		now := time.Unix(1_700_000_000, 0)
+		outbox.now = func() time.Time { return now }
 		ctx := context.Background()
 
 		table.get(1).upload.Add(5)
@@ -109,6 +116,7 @@ func TestReportOutboxReturnsARefusedBatch(t *testing.T) {
 			t.Fatalf("%d: a refused batch is kept for resending", status)
 		}
 		table.get(1).upload.Add(2)
+		now = now.Add(defaultMinBackoff)
 		if err := outbox.flush(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -123,9 +131,12 @@ func TestReportOutboxReturnsTrafficOfARemovedUser(t *testing.T) {
 	table := newUserTable(context.Background())
 	table.update([]adapter.User{{ID: 1}}, 0)
 	outbox, sent := trafficOutbox(table, &serverv1.Error{Status: 403})
+	now := time.Unix(1_700_000_000, 0)
+	outbox.now = func() time.Time { return now }
 	table.get(1).download.Add(9)
 	table.update(nil, 0)
 	outbox.flush(context.Background())
+	now = now.Add(defaultMinBackoff)
 	if err := outbox.flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -139,11 +150,13 @@ func TestReportOutboxDetectLogs(t *testing.T) {
 	var sent [][]adapter.DetectLog
 	var ids []string
 	answers := []error{errors.New("connection reset"), nil}
+	now := time.Unix(1_700_000_000, 0)
 	outbox := &reportOutbox[adapter.DetectLog]{
 		name:    "detect log",
 		logger:  log.NewNOPFactory().Logger(),
 		collect: auditor.collect,
 		restore: auditor.restore,
+		now:     func() time.Time { return now },
 		send: func(_ context.Context, reportID string, items []adapter.DetectLog) error {
 			sent = append(sent, items)
 			ids = append(ids, reportID)
@@ -158,11 +171,79 @@ func TestReportOutboxDetectLogs(t *testing.T) {
 	auditor.record(1, 1)
 	auditor.record(2, 1)
 	answers = append(answers, nil)
+	now = now.Add(defaultMinBackoff)
 	if err := outbox.flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 3 || ids[0] != ids[1] || len(sent[1]) != 1 || ids[2] == ids[0] || len(sent[2]) != 2 {
 		t.Fatalf("sent %v under %v", sent, ids)
+	}
+}
+
+func TestReportOutboxBackoffAndCap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var (
+		attempts int
+		restored int
+		pending  = []int{1, 2, 3, 4, 5}
+		failErr  = errors.New("temporary failure")
+	)
+	outbox := &reportOutbox[int]{
+		name:       "test",
+		logger:     log.NewNOPFactory().Logger(),
+		now:        func() time.Time { return now },
+		maxItems:   3,
+		minBackoff: 10 * time.Second,
+		maxBackoff: 30 * time.Second,
+		collect: func() []int {
+			out := pending
+			pending = nil
+			return out
+		},
+		restore: func(items []int) {
+			restored = len(items)
+		},
+		send: func(_ context.Context, _ string, items []int) error {
+			attempts++
+			if len(items) != 3 {
+				t.Fatalf("expected capped batch of 3, got %d", len(items))
+			}
+			return failErr
+		},
+	}
+	ctx := context.Background()
+	if err := outbox.flush(ctx); err == nil || attempts != 1 {
+		t.Fatalf("first attempt: attempts=%d err=%v", attempts, err)
+	}
+	// First transient failure retries immediately on next push tick.
+	if err := outbox.flush(ctx); err == nil || attempts != 2 {
+		t.Fatalf("second attempt: attempts=%d err=%v", attempts, err)
+	}
+	// Within 10s backoff window after 2nd failure: skipped.
+	now = now.Add(9 * time.Second)
+	if err := outbox.flush(ctx); err != nil || attempts != 2 {
+		t.Fatalf("expected skip during 10s backoff, attempts=%d err=%v", attempts, err)
+	}
+	// After 10s: attempt 3 runs, next backoff is 20s.
+	now = now.Add(time.Second)
+	if err := outbox.flush(ctx); err == nil || attempts != 3 {
+		t.Fatalf("third attempt: attempts=%d err=%v", attempts, err)
+	}
+	now = now.Add(19 * time.Second)
+	if err := outbox.flush(ctx); err != nil || attempts != 3 {
+		t.Fatalf("expected skip during 20s backoff, attempts=%d err=%v", attempts, err)
+	}
+	// forceFlush bypasses backoff.
+	failErr = &serverv1.Error{Status: 400}
+	if err := outbox.forceFlush(ctx); !adapter.IsRefused(err) || attempts != 4 {
+		t.Fatalf("forceFlush attempt: attempts=%d err=%v", attempts, err)
+	}
+	if restored != 3 {
+		t.Fatalf("expected restored capped to 3, got %d", restored)
+	}
+	// After repeated failures, backoff is capped at maxBackoff (30s).
+	if got := outbox.backoffDuration(5); got != 30*time.Second {
+		t.Fatalf("expected backoff capped at 30s, got %v", got)
 	}
 }
 

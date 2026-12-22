@@ -224,7 +224,10 @@ func (c *Client) Heartbeat(ctx context.Context, req adapter.HeartbeatRequest) (a
 			IP     string `json:"ip"`
 		} `json:"kick_ips"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil && !errors.Is(err, io.EOF) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return adapter.HeartbeatResponse{}, E.Cause(err, "PUT /heartbeat: decode response")
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 	kickIPs := make([]adapter.UserKickIP, 0, len(result.KickIPs))
 	for _, item := range result.KickIPs {

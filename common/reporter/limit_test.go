@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func TestLimiterSendsAProblemOnce(t *testing.T) {
@@ -43,5 +45,23 @@ func TestLimiterCapsDistinctProblems(t *testing.T) {
 	now = now.Add(eventInterval)
 	if ok, _ := limiter.allow("a new problem"); !ok {
 		t.Fatal("the rate did not refill")
+	}
+}
+
+func TestLimiterEvictsOldestWhenWindowFull(t *testing.T) {
+	limiter := newLimiter()
+	now := time.Unix(0, 0)
+	limiter.now = func() time.Time { return now }
+
+	for i := range maxTracked + 20 {
+		// Distinct non-numeric keys so they don't collapse under '#'.
+		key := "err-" + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26))
+		limiter.allow(key)
+		// Advance past eventInterval so rate limiter allows, but stay within repeatWindow.
+		now = now.Add(10 * time.Millisecond)
+		limiter.rate = rate.NewLimiter(rate.Inf, eventBurst)
+	}
+	if len(limiter.seen) > maxTracked {
+		t.Fatalf("len(seen) = %d, exceeds maxTracked %d", len(limiter.seen), maxTracked)
 	}
 }

@@ -6,8 +6,11 @@ package update
 
 import (
 	"archive/tar"
+	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +27,12 @@ import (
 )
 
 const (
-	updateTimeout = 5 * time.Minute
-	stallTimeout  = 30 * time.Second
+	updateTimeout      = 5 * time.Minute
+	stallTimeout       = 30 * time.Second
+	maxReleaseJSONSize = 4 << 20   // 4 MiB
+	maxChecksumSize    = 1 << 20   // 1 MiB
+	maxBinarySize      = 256 << 20 // 256 MiB
+	maxTarDrainSize    = 64 << 20  // 64 MiB
 )
 
 // ErrInProgress is returned when another upgrade in the same process is
@@ -62,9 +69,20 @@ func Do(ctx context.Context, repo string) error {
 		return fmt.Errorf("fetch release info: %w", err)
 	}
 
-	downloadURL, isTar := findAsset(rel)
+	assetName, downloadURL, isTar := findAssetInfo(rel)
 	if downloadURL == "" {
 		return fmt.Errorf("no asset for %s/%s in release %s", runtime.GOOS, runtime.GOARCH, rel.TagName)
+	}
+
+	var expectedSHA256 string
+	if checksumURL, perAsset := findChecksumAsset(rel, assetName); checksumURL != "" {
+		sum, found, err := fetchExpectedSHA256(ctx, checksumURL, assetName, perAsset)
+		if err != nil {
+			return fmt.Errorf("fetch checksum: %w", err)
+		}
+		if found {
+			expectedSHA256 = sum
+		}
 	}
 
 	// Resolve the current executable path (follow symlinks)
@@ -91,7 +109,7 @@ func Do(ctx context.Context, repo string) error {
 	binTmpName := binTmp.Name()
 	defer os.Remove(binTmpName)
 
-	if err := downloadBinaryWithRetry(ctx, downloadURL, isTar, binTmp); err != nil {
+	if err := downloadBinaryWithRetry(ctx, downloadURL, isTar, expectedSHA256, binTmp); err != nil {
 		binTmp.Close()
 		return err
 	}
@@ -170,8 +188,13 @@ func fetchLatestRelease(ctx context.Context, repo string) (*ghRelease, error) {
 	}
 	// Fallback to GitHub web redirect when api.github.com is rate-limited (403/429).
 	webURL := fmt.Sprintf("https://github.com/%s/releases/latest", repo)
-	if rel, err := fetchLatestReleaseFromRedirect(ctx, repo, webURL, "tcp4"); err == nil {
-		return rel, nil
+	for _, network := range []string{"", "tcp4"} {
+		if ctx.Err() != nil {
+			break
+		}
+		if rel, err := fetchLatestReleaseFromRedirect(ctx, repo, webURL, network); err == nil {
+			return rel, nil
+		}
 	}
 	return nil, apiErr
 }
@@ -193,7 +216,7 @@ func fetchLatestReleaseFromAPI(ctx context.Context, apiURL, network string) (*gh
 		return nil, fmt.Errorf("GitHub API: HTTP %d", resp.StatusCode)
 	}
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleaseJSONSize)).Decode(&rel); err != nil {
 		return nil, err
 	}
 	return &rel, nil
@@ -226,34 +249,148 @@ func fetchLatestReleaseFromRedirect(ctx context.Context, repo, webURL, network s
 		return nil, fmt.Errorf("invalid release tag in %q", loc)
 	}
 	tagged := fmt.Sprintf("next-server-%s-%s-%s.tar.gz", tag, runtime.GOOS, runtime.GOARCH)
+	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, tag)
+	assets := []ghAsset{{
+		Name:               tagged,
+		BrowserDownloadURL: baseURL + "/" + tagged,
+	}}
+	for _, candidate := range []string{tagged + ".sha256", "checksums.txt"} {
+		candidateURL := baseURL + "/" + candidate
+		if headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, candidateURL, nil); err == nil {
+			if headResp, err := client.Do(headReq); err == nil {
+				_ = headResp.Body.Close()
+				if headResp.StatusCode == http.StatusOK {
+					assets = append(assets, ghAsset{
+						Name:               candidate,
+						BrowserDownloadURL: candidateURL,
+					})
+					break
+				}
+			}
+		}
+	}
 	return &ghRelease{
 		TagName: tag,
-		Assets: []ghAsset{{
-			Name:               tagged,
-			BrowserDownloadURL: fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", repo, tag, tagged),
-		}},
+		Assets:  assets,
 	}, nil
 }
 
 // findAsset returns the download URL and whether it is a .tar.gz archive.
 // It tries "<name>-<tag>-<os>-<arch>.tar.gz", then "<name>-<os>-<arch>".
 func findAsset(rel *ghRelease) (url string, isTar bool) {
+	_, url, isTar = findAssetInfo(rel)
+	return url, isTar
+}
+
+func findAssetInfo(rel *ghRelease) (name, url string, isTar bool) {
 	tagged := fmt.Sprintf("next-server-%s-%s-%s.tar.gz", rel.TagName, runtime.GOOS, runtime.GOARCH)
 	plain := fmt.Sprintf("next-server-%s-%s", runtime.GOOS, runtime.GOARCH)
 	for _, a := range rel.Assets {
 		if a.Name == tagged {
-			return a.BrowserDownloadURL, true
+			return a.Name, a.BrowserDownloadURL, true
 		}
 	}
 	for _, a := range rel.Assets {
 		if a.Name == plain {
+			return a.Name, a.BrowserDownloadURL, false
+		}
+	}
+	return "", "", false
+}
+
+func findChecksumAsset(rel *ghRelease, assetName string) (url string, perAsset bool) {
+	perAssetName := assetName + ".sha256"
+	for _, a := range rel.Assets {
+		if a.Name == perAssetName {
+			return a.BrowserDownloadURL, true
+		}
+	}
+	for _, a := range rel.Assets {
+		switch strings.ToLower(a.Name) {
+		case "checksums.txt", "sha256sums", "sha256sums.txt":
 			return a.BrowserDownloadURL, false
 		}
 	}
 	return "", false
 }
 
-func downloadBinaryWithRetry(ctx context.Context, url string, isTar bool, dst *os.File) error {
+func fetchExpectedSHA256(ctx context.Context, checksumURL, assetName string, perAsset bool) (string, bool, error) {
+	var lastErr error
+	for _, network := range []string{"", "tcp4"} {
+		if ctx.Err() != nil {
+			break
+		}
+		client := newUpdateClient(network, stallTimeout)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
+		if err != nil {
+			client.CloseIdleConnections()
+			return "", false, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			client.CloseIdleConnections()
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxChecksumSize+1))
+		resp.Body.Close()
+		client.CloseIdleConnections()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if len(data) > maxChecksumSize {
+			return "", false, fmt.Errorf("checksum file exceeds %d bytes", maxChecksumSize)
+		}
+		return parseSHA256Checksum(string(data), assetName, perAsset)
+	}
+	return "", false, lastErr
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func parseSHA256Checksum(content, assetName string, perAsset bool) (string, bool, error) {
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !isValidSHA256Hex(fields[0]) {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		if perAsset && len(fields) == 1 {
+			return hash, true, nil
+		}
+		if len(fields) >= 2 {
+			name := strings.TrimPrefix(fields[1], "*")
+			if name == assetName || path.Base(name) == assetName {
+				return hash, true, nil
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", false, err
+	}
+	if perAsset {
+		return "", false, fmt.Errorf("no valid sha256 checksum found for %s", assetName)
+	}
+	return "", false, nil
+}
+
+func downloadBinaryWithRetry(ctx context.Context, url string, isTar bool, expectedSHA256 string, dst *os.File) error {
 	var lastErr error
 	// Try default dual-stack first, then fall back to IPv4 twice in case IPv6
 	// to release-assets.githubusercontent.com is throttled/blackholed or CDN resets.
@@ -270,7 +407,7 @@ func downloadBinaryWithRetry(ctx context.Context, url string, isTar bool, dst *o
 			}
 		}
 		client := newUpdateClient(network, stallTimeout)
-		err := downloadBinaryWithClient(ctx, client, url, isTar, dst)
+		err := downloadBinaryWithClientAndChecksum(ctx, client, url, isTar, expectedSHA256, dst)
 		client.CloseIdleConnections()
 		if err == nil {
 			return nil
@@ -281,10 +418,14 @@ func downloadBinaryWithRetry(ctx context.Context, url string, isTar bool, dst *o
 }
 
 func downloadBinary(ctx context.Context, url string, isTar bool, dst io.Writer) error {
-	return downloadBinaryWithClient(ctx, http.DefaultClient, url, isTar, dst)
+	return downloadBinaryWithClientAndChecksum(ctx, http.DefaultClient, url, isTar, "", dst)
 }
 
 func downloadBinaryWithClient(ctx context.Context, client *http.Client, url string, isTar bool, dst io.Writer) error {
+	return downloadBinaryWithClientAndChecksum(ctx, client, url, isTar, "", dst)
+}
+
+func downloadBinaryWithClientAndChecksum(ctx context.Context, client *http.Client, url string, isTar bool, expectedSHA256 string, dst io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("download: %w", err)
@@ -297,18 +438,47 @@ func downloadBinaryWithClient(ctx context.Context, client *http.Client, url stri
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download: HTTP %d", resp.StatusCode)
 	}
+	var body io.Reader = resp.Body
+	var hasher io.Writer
+	h := sha256.New()
+	if expectedSHA256 != "" {
+		hasher = h
+		body = io.TeeReader(resp.Body, hasher)
+	}
 	if isTar {
-		if err := extractBinaryFromTarGz(resp.Body, dst); err != nil {
+		if err := extractBinaryFromTarGz(body, dst); err != nil {
 			return fmt.Errorf("extract binary: %w", err)
+		}
+		if hasher != nil {
+			drained, err := io.Copy(io.Discard, io.LimitReader(body, maxTarDrainSize+1))
+			if err != nil {
+				return fmt.Errorf("download: %w", err)
+			}
+			if drained > maxTarDrainSize {
+				return fmt.Errorf("download: trailing archive data exceeds %d bytes", maxTarDrainSize)
+			}
+			actual := hex.EncodeToString(h.Sum(nil))
+			if !strings.EqualFold(actual, expectedSHA256) {
+				return fmt.Errorf("checksum mismatch: got %s, want %s", actual, expectedSHA256)
+			}
 		}
 		return nil
 	}
-	n, err := io.Copy(dst, resp.Body)
+	n, err := io.Copy(dst, io.LimitReader(body, maxBinarySize+1))
 	if err != nil {
 		return fmt.Errorf("download: %w", err)
 	}
+	if n > maxBinarySize {
+		return fmt.Errorf("download: binary exceeds %d bytes", maxBinarySize)
+	}
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
 		return fmt.Errorf("download: incomplete body (%d of %d bytes)", n, resp.ContentLength)
+	}
+	if hasher != nil {
+		actual := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(actual, expectedSHA256) {
+			return fmt.Errorf("checksum mismatch: got %s, want %s", actual, expectedSHA256)
+		}
 	}
 	return nil
 }
@@ -334,8 +504,12 @@ func extractBinaryFromTarGz(r io.Reader, dst io.Writer) error {
 		}
 		base := filepath.Base(hdr.Name)
 		if base == "next-server" || strings.HasPrefix(base, "next-server") && !strings.Contains(base, ".") {
-			if _, err = io.Copy(dst, tr); err != nil {
+			n, err := io.Copy(dst, io.LimitReader(tr, maxBinarySize+1))
+			if err != nil {
 				return err
+			}
+			if n > maxBinarySize {
+				return fmt.Errorf("binary exceeds %d bytes", maxBinarySize)
 			}
 			found = true
 			break
@@ -345,8 +519,14 @@ func extractBinaryFromTarGz(r io.Reader, dst io.Writer) error {
 		return fmt.Errorf("binary 'next-server' not found in archive")
 	}
 	// Drain trailing tar padding so gzip verifies the full CRC32 and length trailer.
-	_, err = io.Copy(io.Discard, gz)
-	return err
+	drained, err := io.Copy(io.Discard, io.LimitReader(gz, maxTarDrainSize+1))
+	if err != nil {
+		return err
+	}
+	if drained > maxTarDrainSize {
+		return fmt.Errorf("archive trailing data exceeds %d bytes", maxTarDrainSize)
+	}
+	return nil
 }
 
 func copyReplace(src, dst string) error {
@@ -384,27 +564,47 @@ func copyReplace(src, dst string) error {
 	}
 
 	// 2. If creating temp in dstDir or rename fails, remove dst first (unlink avoids ETXTBSY on running binary)
-	// Backup to dst.old first so we don't lose the binary if copy fails
+	// Backup to dst.old first so we don't lose the binary if copy fails.
 	backup := dst + ".old"
 	_ = os.Remove(backup)
+	hasBackup := false
 	if err := os.Rename(dst, backup); err == nil {
-		defer os.Remove(backup)
+		hasBackup = true
 	} else {
 		_ = os.Remove(dst)
 	}
 
+	restoreBackup := func() {
+		if hasBackup {
+			_ = os.Rename(backup, dst)
+		}
+	}
+
 	in, err := os.Open(src)
 	if err != nil {
+		restoreBackup()
 		return err
 	}
 	defer in.Close()
 
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
 	if err != nil {
+		restoreBackup()
 		return err
 	}
-	defer out.Close()
 
-	_, err = io.Copy(out, in)
-	return err
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dst)
+		restoreBackup()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	if hasBackup {
+		_ = os.Remove(backup)
+	}
+	return nil
 }

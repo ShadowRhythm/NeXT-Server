@@ -136,3 +136,45 @@ func TestSignatureURLUpdates(t *testing.T) {
 		t.Error("lost the remote signatures")
 	}
 }
+
+func TestSignatureURLDoesNotCacheETagOnParseError(t *testing.T) {
+	var serveValid atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"bad-v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"bad-v1"`)
+		if serveValid.Load() {
+			w.Write([]byte(`{"signatures": [{"name": "recovered", "kind": "mining", "regex": "good-pool"}]}`))
+			return
+		}
+		w.Write([]byte(`{not valid json`))
+	}))
+	defer server.Close()
+
+	set, err := newSignatureSet(option.AbuseSignaturesOptions{URL: server.URL}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set.client = server.Client()
+	ctx := context.Background()
+
+	if _, err := set.refresh(ctx); err == nil {
+		t.Fatal("expected parse error on corrupt remote signatures")
+	}
+	if set.remote.version != "" {
+		t.Fatalf("expected ETag not cached after parse failure, got %q", set.remote.version)
+	}
+
+	serveValid.Store(true)
+	if _, err := set.refresh(ctx); err != nil {
+		t.Fatalf("expected retry to recover after parse failure: %v", err)
+	}
+	if set.remote.version != `"bad-v1"` {
+		t.Fatalf("expected ETag saved after valid parse, got %q", set.remote.version)
+	}
+	if !slices.Contains(signatureNames(set), "recovered") {
+		t.Fatal("expected recovered signature loaded")
+	}
+}

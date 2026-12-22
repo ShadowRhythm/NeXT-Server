@@ -30,11 +30,12 @@ import (
 var _ adapter.NodeServer = (*Server)(nil)
 
 type Server struct {
-	logger    logger.ContextLogger
-	router    boxAdapter.ConnectionRouterEx
-	listener  *inbound.Listener
-	tlsConfig tls.ServerConfig
-	service   *hysteria2.Service[int]
+	logger              logger.ContextLogger
+	router              boxAdapter.ConnectionRouterEx
+	listener            *inbound.Listener
+	tlsConfig           tls.ServerConfig
+	service             *hysteria2.Service[int]
+	masqueradeTransport *http.Transport
 }
 
 func New(options inbound.NodeOptions) (*Server, error) {
@@ -50,10 +51,20 @@ func New(options inbound.NodeOptions) (*Server, error) {
 		router:    options.Router,
 		tlsConfig: tlsConfig,
 	}
-	masqueradeHandler, err := buildMasqueradeHandler(options.Server.Masquerade)
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			if server.masqueradeTransport != nil {
+				server.masqueradeTransport.CloseIdleConnections()
+			}
+			_ = common.Close(server.listener, server.tlsConfig, server.service)
+		}
+	}()
+	masqueradeHandler, masqueradeTransport, err := buildMasqueradeHandlerWithTransport(options.Server.Masquerade)
 	if err != nil {
 		return nil, err
 	}
+	server.masqueradeTransport = masqueradeTransport
 	serviceOptions := hysteria2.ServiceOptions{
 		Context:           options.Context,
 		Logger:            options.Logger,
@@ -84,6 +95,7 @@ func New(options inbound.NodeOptions) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	succeeded = true
 	return server, nil
 }
 
@@ -100,6 +112,9 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) Close() error {
+	if s.masqueradeTransport != nil {
+		s.masqueradeTransport.CloseIdleConnections()
+	}
 	return common.Close(s.listener, s.tlsConfig, s.service)
 }
 
@@ -119,26 +134,31 @@ func (s *Server) UpdateUsers(users []adapter.User) error {
 }
 
 func buildMasqueradeHandler(masquerade *boxOption.Hysteria2Masquerade) (http.Handler, error) {
+	handler, _, err := buildMasqueradeHandlerWithTransport(masquerade)
+	return handler, err
+}
+
+func buildMasqueradeHandlerWithTransport(masquerade *boxOption.Hysteria2Masquerade) (http.Handler, *http.Transport, error) {
 	if masquerade == nil || masquerade.Type == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	switch masquerade.Type {
 	case C.Hysterai2MasqueradeTypeFile:
 		dir := os.ExpandEnv(masquerade.FileOptions.Directory)
 		if dir == "" {
-			return nil, E.New("masquerade.directory is required")
+			return nil, nil, E.New("masquerade.directory is required")
 		}
 		if _, err := os.ReadDir(dir); err != nil && !os.IsNotExist(err) {
-			return nil, E.Cause(err, "read masquerade directory")
+			return nil, nil, E.Cause(err, "read masquerade directory")
 		}
-		return http.FileServer(http.Dir(dir)), nil
+		return http.FileServer(http.Dir(dir)), nil, nil
 	case C.Hysterai2MasqueradeTypeProxy:
 		masqueradeURL, err := url.Parse(masquerade.ProxyOptions.URL)
 		if err != nil {
-			return nil, E.Cause(err, "parse masquerade URL")
+			return nil, nil, E.Cause(err, "parse masquerade URL")
 		}
 		if (masqueradeURL.Scheme != "http" && masqueradeURL.Scheme != "https") || masqueradeURL.Host == "" {
-			return nil, E.New("masquerade proxy URL must be http or https with host: ", masquerade.ProxyOptions.URL)
+			return nil, nil, E.New("masquerade proxy URL must be http or https with host: ", masquerade.ProxyOptions.URL)
 		}
 		rewriteHost := masquerade.ProxyOptions.RewriteHost
 		transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -154,7 +174,7 @@ func buildMasqueradeHandler(masquerade *boxOption.Hysteria2Masquerade) (http.Han
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				w.WriteHeader(http.StatusBadGateway)
 			},
-		}, nil
+		}, transport, nil
 	case C.Hysterai2MasqueradeTypeString:
 		headers := masquerade.StringOptions.Headers
 		statusCode := masquerade.StringOptions.StatusCode
@@ -169,9 +189,9 @@ func buildMasqueradeHandler(masquerade *boxOption.Hysteria2Masquerade) (http.Han
 				w.WriteHeader(statusCode)
 			}
 			_, _ = w.Write(content)
-		}), nil
+		}), nil, nil
 	default:
-		return nil, E.New("unknown masquerade type: ", masquerade.Type)
+		return nil, nil, E.New("unknown masquerade type: ", masquerade.Type)
 	}
 }
 

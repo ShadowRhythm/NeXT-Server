@@ -171,3 +171,18 @@ func TestFetchUsersIncludesIPLimitAndHeartbeatParsesKickIPs(t *testing.T) {
 		t.Fatalf("user_ipv6_status = %v, want fallback", got)
 	}
 }
+
+func TestHeartbeatRejectsMalformedJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{bad json`))
+	}))
+	defer server.Close()
+	client, err := NewClient(option.ServerOptions{URL: server.URL, Key: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Heartbeat(context.Background(), adapter.HeartbeatRequest{OnlineUsers: 1}); err == nil {
+		t.Fatal("expected decode error for malformed heartbeat JSON")
+	}
+}

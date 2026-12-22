@@ -66,11 +66,25 @@ func (l *limiter) allow(message string) (bool, int) {
 	if seen != nil {
 		suppressed = seen.suppressed
 	}
-	if len(l.seen) >= maxTracked {
-		for key, it := range l.seen {
+	if _, exists := l.seen[key]; !exists && len(l.seen) >= maxTracked {
+		for k, it := range l.seen {
 			if now.Sub(it.sent) >= repeatWindow {
-				delete(l.seen, key)
+				delete(l.seen, k)
 			}
+		}
+		for len(l.seen) >= maxTracked {
+			var oldestKey string
+			var oldest *seenMessage
+			for k, it := range l.seen {
+				if oldest == nil || it.sent.Before(oldest.sent) {
+					oldestKey = k
+					oldest = it
+				}
+			}
+			if oldest == nil {
+				break
+			}
+			delete(l.seen, oldestKey)
 		}
 	}
 	l.seen[key] = &seenMessage{sent: now}

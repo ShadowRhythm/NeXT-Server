@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -183,8 +184,9 @@ func ensureAbuseInConfig(path string) {
 		}
 
 		// Auto-configure Hysteria2 HTTP/3 masquerade to local HTTP (e.g. Nginx port 80)
-		// for TLS-enabled servers unless the user already configured "masquerade".
-		if _, hasMasquerade := serverMap["masquerade"]; !hasMasquerade && !isTLSDisabledInMap(serverMap) {
+		// for TLS-enabled servers unless the user already configured "masquerade"
+		// or explicitly declared a non-hysteria2 server type.
+		if _, hasMasquerade := serverMap["masquerade"]; !hasMasquerade && !isTLSDisabledInMap(serverMap) && !isNonHysteria2InMap(serverMap) {
 			serverMap["masquerade"] = "http://127.0.0.1:80"
 			changed = true
 		}
@@ -193,9 +195,58 @@ func ensureAbuseInConfig(path string) {
 	if changed {
 		newBytes, err := stdjson.MarshalIndent(root, "", "  ")
 		if err == nil {
-			_ = os.WriteFile(path, append(newBytes, '\n'), 0o644)
+			mode := os.FileMode(0o644)
+			if info, statErr := os.Stat(path); statErr == nil {
+				mode = info.Mode().Perm()
+			}
+			_ = writeFileAtomic(path, append(newBytes, '\n'), mode)
 		}
 	}
+}
+
+func isNonHysteria2InMap(serverMap map[string]any) bool {
+	if t, ok := serverMap["type"].(string); ok && t != "" && !strings.EqualFold(t, "hysteria2") {
+		return true
+	}
+	return false
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	targetPath := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+		targetPath = resolved
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".config-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }
 
 func isTLSDisabledInMap(serverMap map[string]any) bool {

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -163,7 +165,7 @@ func TestDownloadBinaryRetryTruncatesAndDedup(t *testing.T) {
 	}
 	defer dst.Close()
 
-	if err := downloadBinaryWithRetry(context.Background(), srv.URL, false, dst); err != nil {
+	if err := downloadBinaryWithRetry(context.Background(), srv.URL, false, "", dst); err != nil {
 		t.Fatalf("downloadBinaryWithRetry failed: %v", err)
 	}
 	if _, err := dst.Seek(0, 0); err != nil {
@@ -202,5 +204,65 @@ func TestFetchLatestReleaseFromRedirect(t *testing.T) {
 	url, isTar := findAsset(rel)
 	if url == "" || !isTar {
 		t.Fatalf("expected tagged tar asset, got url=%q isTar=%v", url, isTar)
+	}
+}
+
+func TestCopyReplaceRestoresBackupOnError(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "existing-bin")
+	if err := os.WriteFile(dst, []byte("original-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Missing src forces fallback error after backup rename if temp copy fails.
+	missingSrc := filepath.Join(dir, "does-not-exist")
+	if err := copyReplace(missingSrc, dst); err == nil {
+		t.Fatal("expected copyReplace error for missing source")
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("dst missing after failed copyReplace: %v", err)
+	}
+	if string(got) != "original-bin" {
+		t.Fatalf("got %q, want original-bin", string(got))
+	}
+}
+
+func TestSHA256ChecksumVerification(t *testing.T) {
+	archive := buildTestTarGz(t, map[string]string{
+		"next-server-1.0.5-linux-amd64/next-server": "verified-bin",
+	})
+	sum := sha256.Sum256(archive)
+	goodHex := hex.EncodeToString(sum[:])
+
+	parsed, found, err := parseSHA256Checksum(goodHex+"  next-server-1.0.5-linux-amd64.tar.gz\n", "next-server-1.0.5-linux-amd64.tar.gz", false)
+	if err != nil || !found || parsed != goodHex {
+		t.Fatalf("parseSHA256Checksum manifest: parsed=%q found=%v err=%v", parsed, found, err)
+	}
+	parsed, found, err = parseSHA256Checksum(goodHex+"\n", "next-server-1.0.5-linux-amd64.tar.gz", true)
+	if err != nil || !found || parsed != goodHex {
+		t.Fatalf("parseSHA256Checksum per-asset: parsed=%q found=%v err=%v", parsed, found, err)
+	}
+	_, found, err = parseSHA256Checksum(goodHex+"  other-asset.tar.gz\n", "next-server-1.0.5-linux-amd64.tar.gz", false)
+	if err != nil || found {
+		t.Fatalf("expected asset absent from manifest, found=%v err=%v", found, err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	if err := downloadBinaryWithClientAndChecksum(context.Background(), srv.Client(), srv.URL, true, goodHex, &out); err != nil {
+		t.Fatalf("expected valid checksum to pass: %v", err)
+	}
+	if out.String() != "verified-bin" {
+		t.Fatalf("got %q, want verified-bin", out.String())
+	}
+
+	out.Reset()
+	badHex := "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := downloadBinaryWithClientAndChecksum(context.Background(), srv.Client(), srv.URL, true, badHex, &out); err == nil {
+		t.Fatal("expected checksum mismatch error")
 	}
 }
