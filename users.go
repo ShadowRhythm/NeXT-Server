@@ -122,6 +122,10 @@ func (u *userState) setSpeedLimit(bytesPerSecond uint64) {
 	}
 }
 
+// maxTrackedIPs bounds how many distinct source addresses one user accumulates
+// between online reports when ipLimit == 0 (e.g. against IPv6 /64 source-address rotation).
+const maxTrackedIPs = 512
+
 func (u *userState) setIPLimit(limit int) {
 	if limit < 0 {
 		limit = 0
@@ -230,6 +234,18 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 	if activity == nil {
 		if limit > 0 {
 			u.evictToCapacityLocked(limit-1, now, constant.DefaultIPLimitCooldown, address)
+		} else if len(u.ips) >= maxTrackedIPs {
+			u.active++
+			u.access.Unlock()
+			var closed atomic.Bool
+			return u.ctx, func() {
+				if closed.Swap(true) {
+					return
+				}
+				u.access.Lock()
+				u.active--
+				u.access.Unlock()
+			}, nil
 		}
 		u.seq++
 		activity = newIPActivity(u.ctx, now, u.seq)

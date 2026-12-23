@@ -58,7 +58,7 @@ func New(options Options) (*Listener, error) {
 		listener:      newSingListener(options, options.Listen),
 	}
 	if len(options.ProxyProtocolTrusted) > 0 {
-		policy, err := proxyproto.ConnLaxWhiteListPolicy(options.ProxyProtocolTrusted)
+		policy, err := proxyproto.PolicyFromRanges(options.ProxyProtocolTrusted, proxyproto.USE, proxyproto.IGNORE)
 		if err != nil {
 			return nil, E.Cause(err, "parse proxy_protocol_trusted")
 		}

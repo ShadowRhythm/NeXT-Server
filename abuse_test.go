@@ -213,6 +213,10 @@ func (c *singlePacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	return c.destination, nil
 }
 
+func (c *singlePacketConn) SetReadDeadline(time.Time) error {
+	return nil
+}
+
 func TestInspectPacketUTP(t *testing.T) {
 	sdrProbe := make([]byte, 1300)
 	sdrProbe[0] = 0x01
@@ -385,5 +389,41 @@ func TestInspectPacketUTP(t *testing.T) {
 	logs := aud.collect()
 	if len(logs) != 1 || logs[0].RuleID != 42 {
 		t.Fatalf("detect logs = %+v, want rule 42", logs)
+	}
+}
+
+func TestPacketFilterAppliesDetectRulesAndAllowsWriteUnwrap(t *testing.T) {
+	auditor := newAuditor()
+	auditor.setRules([]adapter.DetectRule{{ID: 99, Type: adapter.DetectRuleTypePlain, Regexp: mustCompile(t, `forbidden\.example`)}})
+	guard, err := newAbuseGuard(decodeAbuse(t, `{"disabled": true}`), log.NewNOPFactory().Logger(), auditor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := newUserState(context.Background(), 1)
+	source := &packetSource{}
+	add := func(destination, payload string) {
+		source.packets = append(source.packets, struct {
+			destination M.Socksaddr
+			payload     []byte
+		}{M.ParseSocksaddr(destination), []byte(payload)})
+	}
+	add("198.51.100.1:53", "query for forbidden.example")
+	add("198.51.100.1:53", "clean")
+	conn := guard.filterPackets(context.Background(), user, source)
+	pfc, ok := conn.(*packetFilterConn)
+	if !ok || !pfc.WriterReplaceable() {
+		t.Fatal("packetFilterConn should wrap for detect rules and be writer-replaceable")
+	}
+	buffer := buf.NewPacket()
+	defer buffer.Release()
+	if _, err = conn.ReadPacket(buffer); err != nil {
+		t.Fatal(err)
+	}
+	if string(buffer.Bytes()) != "clean" {
+		t.Fatalf("got %q, want clean", buffer.Bytes())
+	}
+	logs := auditor.collect()
+	if len(logs) != 1 || logs[0].RuleID != 99 {
+		t.Fatalf("detect logs: %+v", logs)
 	}
 }

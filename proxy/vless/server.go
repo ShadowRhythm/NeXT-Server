@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"slices"
 	"sync/atomic"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
@@ -35,6 +36,8 @@ type Server struct {
 	listener  *inbound.Listener
 	flow      string
 	service   atomic.Pointer[vless.Service[int]]
+	userIDs   []int
+	userUUIDs []string
 	tlsConfig tls.ServerConfig
 	transport boxAdapter.V2RayServerTransport
 }
@@ -115,13 +118,19 @@ func (s *Server) UpdateUsers(users []adapter.User) error {
 		uuids = append(uuids, user.UUID)
 		flows = append(flows, s.flow)
 	}
+	if s.service.Load() != nil && slices.Equal(ids, s.userIDs) && slices.Equal(uuids, s.userUUIDs) {
+		return nil
+	}
 	service := vless.NewService[int](s.logger, boxAdapter.NewUpstreamContextHandler(s.newConnectionEx, s.newPacketConnectionEx))
 	service.UpdateUsers(ids, uuids, flows)
+	s.userIDs = ids
+	s.userUUIDs = uuids
 	s.service.Store(service)
 	return nil
 }
 
 func (s *Server) newConnection(ctx context.Context, conn net.Conn, metadata boxAdapter.InboundContext, onClose N.CloseHandlerFunc) {
+	inbound.SetHandshakeDeadline(conn)
 	err := s.service.Load().NewConnection(boxAdapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -130,6 +139,7 @@ func (s *Server) newConnection(ctx context.Context, conn net.Conn, metadata boxA
 }
 
 func (s *Server) newConnectionEx(ctx context.Context, conn net.Conn, metadata boxAdapter.InboundContext, onClose N.CloseHandlerFunc) {
+	inbound.ClearHandshakeDeadline(conn)
 	userID, loaded := auth.UserFromContext[int](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
@@ -143,6 +153,7 @@ func (s *Server) newConnectionEx(ctx context.Context, conn net.Conn, metadata bo
 }
 
 func (s *Server) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata boxAdapter.InboundContext, onClose N.CloseHandlerFunc) {
+	inbound.ClearHandshakeDeadline(conn)
 	userID, loaded := auth.UserFromContext[int](ctx)
 	if !loaded {
 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)

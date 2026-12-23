@@ -95,6 +95,21 @@ func NewClient(options option.ServerOptions) (*Client, error) {
 		httpClient: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if baseURL.Scheme == "https" && req.URL.Scheme != "https" {
+					return E.New("refusing redirect from https to ", req.URL.Scheme)
+				}
+				if !strings.EqualFold(req.URL.Host, baseURL.Host) {
+					return E.New("refusing cross-host redirect to ", req.URL.Host)
+				}
+				if len(via) > 0 && via[0].Method != http.MethodGet && via[0].Method != http.MethodHead {
+					return E.New("refusing redirect on ", via[0].Method, " request")
+				}
+				if len(via) >= 10 {
+					return E.New("stopped after 10 redirects")
+				}
+				return nil
+			},
 		},
 		baseURL:  strings.TrimSuffix(baseURL.String(), "/") + "/api/server/v1",
 		key:      options.Key,

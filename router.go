@@ -6,11 +6,13 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"time"
 
 	"github.com/The-NeXT-Project/NeXT-Server/adapter"
 
 	boxAdapter "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/sniff"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -20,6 +22,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
+
+const streamInspectBufferSize = 16 << 10
 
 var _ adapter.Router = (*Server)(nil)
 
@@ -32,49 +36,62 @@ func (s *Server) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	err = s.abuse.admit(ctx, user, N.NetworkTCP, metadata.Destination)
-	if err != nil {
+	// Capture the scope before any blocking inspection or DNS lookup so a
+	// concurrent ban or user removal closes this connection too.
+	scopeCtx := user.connectionContext()
+	stop := context.AfterFunc(scopeCtx, func() { conn.Close() })
+	closeEarly := func(err error) {
+		stop()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
+	}
+	err = s.abuse.checkPre(ctx, user, N.NetworkTCP, metadata.Destination)
+	if err != nil {
+		closeEarly(err)
 		s.logRefusal(ctx, user, err)
 		return
 	}
-	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	if s.auditor.enabled() || s.abuse.inspectsPayload() {
 		conn, err = s.inspectStream(ctx, conn, &metadata, user)
 		if err != nil {
-			stopUser()
-			N.CloseOnHandshakeFailure(conn, onClose, err)
-			s.logRefusal(ctx, user, err)
+			closeEarly(err)
+			if !E.IsClosedOrCanceled(err) {
+				s.logRefusal(ctx, user, err)
+			}
 			return
 		}
 	}
-	err = s.resolve(ctx, &metadata)
-	if err != nil {
-		stopUser()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
-		s.logger.DebugContext(ctx, err)
+	resolveErr := s.resolve(scopeCtx, &metadata)
+	target := trackingDestination(metadata)
+	if err = s.abuse.admit(ctx, user, N.NetworkTCP, target); err != nil {
+		closeEarly(err)
+		s.logRefusal(ctx, user, err)
+		return
+	}
+	if resolveErr != nil {
+		closeEarly(resolveErr)
+		s.logger.DebugContext(ctx, resolveErr)
 		return
 	}
 	err = s.checkDestination(&metadata)
 	if err != nil {
-		stopUser()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		closeEarly(err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
+		return
+	}
+	if err = scopeCtx.Err(); err != nil {
+		closeEarly(err)
 		return
 	}
 	ipCtx, done, err := user.open(metadata.Source.Addr)
 	if err != nil {
-		stopUser()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		closeEarly(err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
 		return
 	}
 	if limiter := user.limiter.Load(); limiter != nil {
-		conn = limiter.Conn(user.ctx, conn)
+		conn = limiter.Conn(scopeCtx, conn)
 	}
 	conn = bufio.NewInt64CounterConn(conn, user.uploadCounters, user.downloadCounters)
-	stopUser()
-	stopUser = context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	stopIP := context.AfterFunc(ipCtx, func() { conn.Close() })
 	dialer := s.dialerForUser(user)
 	var watch *dialWatch
@@ -82,13 +99,12 @@ func (s *Server) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata 
 		watch = s.abuse.watchDial(dialer)
 		dialer = watch
 	}
-	destination := metadata.Destination
 	s.connections.NewConnection(ctx, dialer, conn, metadata, func(err error) {
 		if watch != nil && err != nil && !watch.connected.Load() {
-			s.abuse.dialFailed(ctx, user, watch, destination, err)
+			s.abuse.dialFailed(ctx, user, watch, target, err)
 		}
 		stopIP()
-		stopUser()
+		stop()
 		done()
 		onClose(err)
 	})
@@ -101,42 +117,53 @@ func (s *Server) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	err = s.abuse.admit(ctx, user, N.NetworkUDP, metadata.Destination)
-	if err != nil {
+	scopeCtx := user.connectionContext()
+	stop := context.AfterFunc(scopeCtx, func() { conn.Close() })
+	closeEarly := func(err error) {
+		stop()
 		N.CloseOnHandshakeFailure(conn, onClose, err)
+	}
+	err = s.abuse.checkPre(ctx, user, N.NetworkUDP, metadata.Destination)
+	if err != nil {
+		closeEarly(err)
 		s.logRefusal(ctx, user, err)
 		return
 	}
-	stopUser := context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	if s.auditor.enabled() || s.abuse.inspectsPacketPayload() {
 		conn, err = s.inspectPacket(ctx, conn, &metadata, user)
 		if err != nil {
-			stopUser()
-			N.CloseOnHandshakeFailure(conn, onClose, err)
+			closeEarly(err)
 			if !E.IsClosedOrCanceled(err) {
 				s.logRefusal(ctx, user, err)
 			}
 			return
 		}
 	}
-	err = s.resolve(ctx, &metadata)
-	if err != nil {
-		stopUser()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
-		s.logger.DebugContext(ctx, err)
+	resolveErr := s.resolve(scopeCtx, &metadata)
+	target := trackingDestination(metadata)
+	if err = s.abuse.admit(ctx, user, N.NetworkUDP, target); err != nil {
+		closeEarly(err)
+		s.logRefusal(ctx, user, err)
+		return
+	}
+	if resolveErr != nil {
+		closeEarly(resolveErr)
+		s.logger.DebugContext(ctx, resolveErr)
 		return
 	}
 	err = s.checkDestination(&metadata)
 	if err != nil {
-		stopUser()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		closeEarly(err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
+		return
+	}
+	if err = scopeCtx.Err(); err != nil {
+		closeEarly(err)
 		return
 	}
 	ipCtx, done, err := user.open(metadata.Source.Addr)
 	if err != nil {
-		stopUser()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		closeEarly(err)
 		s.logger.DebugContext(ctx, "[", user.id, "] ", err)
 		return
 	}
@@ -144,15 +171,13 @@ func (s *Server) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn,
 	// the user's traffic.
 	conn = s.abuse.filterPackets(ctx, user, conn)
 	if limiter := user.limiter.Load(); limiter != nil {
-		conn = limiter.PacketConn(user.ctx, conn)
+		conn = limiter.PacketConn(scopeCtx, conn)
 	}
 	conn = bufio.NewInt64CounterPacketConn(conn, user.uploadCounters, nil, user.downloadCounters, nil)
-	stopUser()
-	stopUser = context.AfterFunc(user.connectionContext(), func() { conn.Close() })
 	stopIP := context.AfterFunc(ipCtx, func() { conn.Close() })
 	s.connections.NewPacketConnection(ctx, s.dialerForUser(user), conn, metadata, func(err error) {
 		stopIP()
-		stopUser()
+		stop()
 		done()
 		onClose(err)
 	})
@@ -212,6 +237,15 @@ func (s *Server) connectionUser(ctx context.Context) (*userState, error) {
 		return nil, E.New("user ", userID, " is no longer served")
 	}
 	return user, nil
+}
+
+// trackingDestination returns the resolved IP destination when available so
+// wildcard subdomains or mixed-case FQDNs targeting one IP share abuse counters.
+func trackingDestination(metadata boxAdapter.InboundContext) M.Socksaddr {
+	if metadata.Destination.IsFqdn() && len(metadata.DestinationAddresses) > 0 {
+		return M.SocksaddrFrom(metadata.DestinationAddresses[0], metadata.Destination.Port)
+	}
+	return metadata.Destination
 }
 
 var streamSniffers = []sniff.StreamSniffer{
@@ -277,52 +311,52 @@ func sniffUTP(ctx context.Context, metadata *boxAdapter.InboundContext, packet [
 }
 
 // inspectStream peeks at the first payload and refuses the connection when a
-// detect rule matches or the abuse guard finds BitTorrent.
+// detect rule matches or the abuse guard finds P2P, exploits or mining.
 func (s *Server) inspectStream(ctx context.Context, conn net.Conn, metadata *boxAdapter.InboundContext, user *userState) (net.Conn, error) {
-	auditEnabled := s.auditor.enabled()
-	if sniff.Skip(metadata) {
-		if auditEnabled {
-			if rule, hit := s.auditor.match(destinationHost(metadata.Destination), metadata.Domain, nil); hit {
-				s.auditor.record(user.id, rule.ID)
-				return conn, E.New("blocked by detect rule ", rule.ID, ": ", metadata.Destination)
-			}
+	var payload []byte
+	var buffer *buf.Buffer
+	if !sniff.Skip(metadata) {
+		if deadline.NeedAdditionalReadDeadline(conn) {
+			conn = deadline.NewConn(conn)
 		}
-		return conn, nil
+		buffer = buf.NewSize(streamInspectBufferSize)
+		// A server-first protocol sends nothing until the timeout; that is fine.
+		peekErr := sniff.PeekStream(ctx, metadata, conn, nil, buffer, 0, streamSniffers...)
+		if buffer.IsEmpty() && peekErr != nil && !E.IsTimeout(peekErr) {
+			buffer.Release()
+			return conn, peekErr
+		}
+		payload = buffer.Bytes()
 	}
-	if deadline.NeedAdditionalReadDeadline(conn) {
-		conn = deadline.NewConn(conn)
-	}
-	var sniffers []sniff.StreamSniffer
-	switch {
-	case auditEnabled:
-		sniffers = streamSniffers
-	case s.abuse.p2p:
-		sniffers = streamP2PSniffers
-	}
-	buffer := buf.NewPacket()
-	// A server-first protocol sends nothing until the timeout; that is fine.
-	_ = sniff.PeekStream(ctx, metadata, conn, nil, buffer, 0, sniffers...)
+	rule, hit := s.auditor.match(destinationHost(metadata.Destination), metadata.Domain, payload)
 	var err error
-	if auditEnabled {
-		if rule, hit := s.auditor.match(destinationHost(metadata.Destination), metadata.Domain, buffer.Bytes()); hit {
-			s.auditor.record(user.id, rule.ID)
-			err = E.New("blocked by detect rule ", rule.ID, ": ", metadata.Destination)
-		}
-	}
-	if err == nil {
-		err = s.abuse.checkStream(ctx, user, metadata, buffer.Bytes())
-	}
-	if buffer.IsEmpty() {
-		buffer.Release()
+	if hit {
+		s.auditor.record(user.id, rule.ID)
+		err = E.New("blocked by detect rule ", rule.ID, ": ", metadata.Destination)
 	} else {
-		conn = bufio.NewCachedConn(conn, buffer)
+		err = s.abuse.checkStream(ctx, user, metadata, payload)
+	}
+	if buffer != nil {
+		if buffer.IsEmpty() {
+			buffer.Release()
+		} else {
+			conn = bufio.NewCachedConn(conn, buffer)
+		}
 	}
 	return conn, err
 }
 
 func (s *Server) inspectPacket(ctx context.Context, conn N.PacketConn, metadata *boxAdapter.InboundContext, user *userState) (N.PacketConn, error) {
+	if deadline.NeedAdditionalReadDeadline(conn) {
+		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(C.TCPTimeout)); err != nil {
+		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
+		_ = conn.SetReadDeadline(time.Now().Add(C.TCPTimeout))
+	}
 	buffer := buf.NewPacket()
 	destination, err := conn.ReadPacket(buffer)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		buffer.Release()
 		return conn, err
@@ -365,7 +399,9 @@ func (s *Server) resolve(ctx context.Context, metadata *boxAdapter.InboundContex
 	if !s.resolveDomain || !metadata.Destination.IsFqdn() || len(metadata.DestinationAddresses) > 0 {
 		return nil
 	}
-	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", metadata.Destination.Fqdn)
+	lookupCtx, cancel := context.WithTimeout(ctx, C.DNSTimeout)
+	defer cancel()
+	addresses, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", metadata.Destination.Fqdn)
 	if err != nil {
 		return E.Cause(err, "lookup ", metadata.Destination.Fqdn)
 	}
