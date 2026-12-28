@@ -15,6 +15,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/etc/next-server /usr/local/next-server
+LogsDirectory=next-server
 LimitAS=infinity
 LimitRSS=infinity
 LimitCORE=infinity
