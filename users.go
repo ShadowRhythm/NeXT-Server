@@ -12,8 +12,8 @@ import (
 	"github.com/The-NeXT-Project/NeXT-Server/common/limit"
 	"github.com/The-NeXT-Project/NeXT-Server/constant"
 
-	"github.com/sagernet/sing/common/logger"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -238,7 +238,16 @@ func (u *userState) hasUserIPv6DelayElapsed(delay time.Duration, now time.Time) 
 	if u.ipv6Eligible.Load() {
 		return true
 	}
-	if u.connectedDuration(now) >= delay {
+	u.access.Lock()
+	defer u.access.Unlock()
+	if u.ipv6Eligible.Load() {
+		return true
+	}
+	total := u.connectedTotal
+	if u.active > 0 && !u.connectedSince.IsZero() && now.After(u.connectedSince) {
+		total += now.Sub(u.connectedSince)
+	}
+	if total >= delay {
 		u.ipv6Eligible.Store(true)
 		return true
 	}

@@ -41,6 +41,8 @@ func TestUserIPv6OptionsDecode(t *testing.T) {
 				"user_ipv6": {
 					"enabled": true,
 					"prefix": "2a13:edc0:1:7:8000::/65",
+					"assign_delay": "75s",
+					"idle_reset": "30m",
 					"health_check": {
 						"interval": "1800s",
 						"timeout": "5s",
@@ -64,6 +66,12 @@ func TestUserIPv6OptionsDecode(t *testing.T) {
 	got := opts.Servers[1].UserIPv6
 	if got == nil || !got.Enabled || got.Prefix != "2a13:edc0:1:7:8000::/65" {
 		t.Fatalf("unexpected decoded user_ipv6: %+v", got)
+	}
+	if got.AssignDelay == nil || time.Duration(*got.AssignDelay) != 75*time.Second {
+		t.Fatalf("unexpected assign_delay: %+v", got.AssignDelay)
+	}
+	if got.IdleReset == nil || time.Duration(*got.IdleReset) != 30*time.Minute {
+		t.Fatalf("unexpected idle_reset: %+v", got.IdleReset)
 	}
 	if got.HealthCheck == nil || time.Duration(got.HealthCheck.Interval) != 30*time.Minute || time.Duration(got.HealthCheck.Timeout) != 5*time.Second || got.HealthCheck.FailureThreshold != 3 {
 		t.Fatalf("unexpected health_check: %+v", got.HealthCheck)
@@ -164,8 +172,8 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 	if cfg.key != base.Key {
 		t.Fatalf("expected key %q, got %q", base.Key, cfg.key)
 	}
-	if cfg.assignDelay != 3*time.Minute {
-		t.Fatalf("expected default assignDelay 3m, got %v", cfg.assignDelay)
+	if cfg.assignDelay != 75*time.Second {
+		t.Fatalf("expected default assignDelay 75s, got %v", cfg.assignDelay)
 	}
 	if cfg.idleReset != 30*time.Minute {
 		t.Fatalf("expected default idleReset 30m, got %v", cfg.idleReset)
@@ -327,8 +335,8 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 		t.Fatalf("expected dialerForUser to fall back to shared dialer")
 	}
 
-	// Enabled with default assign_delay (3m): new user gets main dialer before
-	// accumulating 3m connected time, and switches to dedicated dialer afterward.
+	// Enabled with default assign_delay (75s): new user gets main dialer before
+	// accumulating 75s connected time, and switches to dedicated dialer afterward.
 	enabledSrv, err := NewServer(ctx, logger, nopReporter, option.ServerOptions{
 		URL: "https://panel.example.com",
 		Key: "node-key",

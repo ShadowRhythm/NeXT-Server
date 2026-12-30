@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	defaultUserIPv6AssignDelay      = 3 * time.Minute
+	defaultUserIPv6AssignDelay      = 75 * time.Second
 	defaultUserIPv6IdleReset        = 30 * time.Minute
 	defaultUserIPv6CheckInterval    = 30 * time.Minute
 	defaultUserIPv6ConfirmInterval  = 1 * time.Minute

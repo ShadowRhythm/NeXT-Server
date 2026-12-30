@@ -9,12 +9,12 @@ type UserIPv6Options struct {
 	Prefix  string `json:"prefix,omitempty"`
 	// AssignDelay waits until a user accumulates this much connected time
 	// before routing their new connections through their dedicated IPv6
-	// address. Defaults to 3m when omitted; set to "0s" to assign immediately.
+	// address. Defaults to 75s when omitted; set to "0s" to assign immediately.
 	AssignDelay *badoption.Duration `json:"assign_delay,omitempty"`
 	// IdleReset resets a user's accumulated connected time after they have no
 	// active connections for this long. Defaults to 30m when omitted; set to
 	// "0s" to never reset.
-	IdleReset *badoption.Duration `json:"idle_reset,omitempty"`
+	IdleReset   *badoption.Duration         `json:"idle_reset,omitempty"`
 	HealthCheck *UserIPv6HealthCheckOptions `json:"health_check,omitempty"`
 }
 
