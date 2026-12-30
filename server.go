@@ -146,6 +146,7 @@ func NewServer(ctx context.Context, logger log.ContextLogger, errorReporter repo
 				server.dialer,
 			)
 		}
+		server.users.ipv6IdleReset = userIPv6.idleReset
 		server.users.makeDialer = func(userID, epoch int) N.Dialer {
 			userDialer, buildErr := server.buildUserDialer(userID, epoch)
 			if buildErr != nil {

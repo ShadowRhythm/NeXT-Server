@@ -32,6 +32,8 @@ import (
 )
 
 const (
+	defaultUserIPv6AssignDelay      = 3 * time.Minute
+	defaultUserIPv6IdleReset        = 30 * time.Minute
 	defaultUserIPv6CheckInterval    = 30 * time.Minute
 	defaultUserIPv6ConfirmInterval  = 1 * time.Minute
 	defaultUserIPv6RecoveryInterval = 5 * time.Minute
@@ -61,6 +63,8 @@ type userIPv6HealthConfig struct {
 type userIPv6Config struct {
 	prefix      netip.Prefix
 	key         string
+	assignDelay time.Duration
+	idleReset   time.Duration
 	healthCheck userIPv6HealthConfig
 }
 
@@ -88,6 +92,20 @@ func parseUserIPv6Options(options option.ServerOptions) (*userIPv6Config, error)
 	if prefix.Bits() >= 128 {
 		return nil, E.New("user_ipv6: prefix length must be less than 128: ", prefix)
 	}
+	assignDelay := defaultUserIPv6AssignDelay
+	if options.UserIPv6.AssignDelay != nil {
+		if *options.UserIPv6.AssignDelay < 0 {
+			return nil, E.New("user_ipv6: invalid assign_delay")
+		}
+		assignDelay = time.Duration(*options.UserIPv6.AssignDelay)
+	}
+	idleReset := defaultUserIPv6IdleReset
+	if options.UserIPv6.IdleReset != nil {
+		if *options.UserIPv6.IdleReset < 0 {
+			return nil, E.New("user_ipv6: invalid idle_reset")
+		}
+		idleReset = time.Duration(*options.UserIPv6.IdleReset)
+	}
 	healthCheck, err := parseUserIPv6HealthCheck(options.UserIPv6.HealthCheck)
 	if err != nil {
 		return nil, err
@@ -95,6 +113,8 @@ func parseUserIPv6Options(options option.ServerOptions) (*userIPv6Config, error)
 	return &userIPv6Config{
 		prefix:      prefix.Masked(),
 		key:         options.Key,
+		assignDelay: assignDelay,
+		idleReset:   idleReset,
 		healthCheck: healthCheck,
 	}, nil
 }

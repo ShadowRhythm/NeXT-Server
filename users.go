@@ -41,15 +41,20 @@ type userState struct {
 	limiter         atomic.Pointer[limit.Limiter]
 	speedLimit      atomic.Uint64
 	dialer          atomic.Pointer[userDialer]
+	ipv6Eligible    atomic.Bool
+	ipv6IdleReset   time.Duration
 	ipv6Epoch       int  // Owned by userTable.update.
 	ipv6DialerDirty bool // Owned by userTable.update.
 
-	access    sync.Mutex
-	ipLimit   int
-	ips       map[netip.Addr]*ipActivity
-	cooldowns map[netip.Addr]time.Time
-	seq       uint64
-	active    int
+	access           sync.Mutex
+	ipLimit          int
+	ips              map[netip.Addr]*ipActivity
+	cooldowns        map[netip.Addr]time.Time
+	seq              uint64
+	active           int
+	connectedSince   time.Time
+	connectedTotal   time.Duration
+	lastDisconnected time.Time
 }
 
 type userDialer struct {
@@ -196,6 +201,50 @@ func (u *userState) evictToCapacityLocked(maxExisting int, now time.Time, cooldo
 	}
 }
 
+func (u *userState) markConnectedLocked(now time.Time) {
+	if u.active == 1 {
+		if u.ipv6IdleReset > 0 && !u.lastDisconnected.IsZero() && now.Sub(u.lastDisconnected) >= u.ipv6IdleReset {
+			u.connectedTotal = 0
+			u.ipv6Eligible.Store(false)
+		}
+		u.connectedSince = now
+	}
+}
+
+func (u *userState) markDisconnectedLocked(now time.Time) {
+	if u.active == 0 && !u.connectedSince.IsZero() {
+		if now.After(u.connectedSince) {
+			u.connectedTotal += now.Sub(u.connectedSince)
+		}
+		u.connectedSince = time.Time{}
+		u.lastDisconnected = now
+	}
+}
+
+func (u *userState) connectedDuration(now time.Time) time.Duration {
+	u.access.Lock()
+	total := u.connectedTotal
+	if u.active > 0 && !u.connectedSince.IsZero() && now.After(u.connectedSince) {
+		total += now.Sub(u.connectedSince)
+	}
+	u.access.Unlock()
+	return total
+}
+
+func (u *userState) hasUserIPv6DelayElapsed(delay time.Duration, now time.Time) bool {
+	if delay <= 0 {
+		return true
+	}
+	if u.ipv6Eligible.Load() {
+		return true
+	}
+	if u.connectedDuration(now) >= delay {
+		u.ipv6Eligible.Store(true)
+		return true
+	}
+	return false
+}
+
 // open records a connection from address, enforces single-node IP limits by
 // evicting the oldest IP when needed, and returns the IP scope context and
 // completion callback.
@@ -208,6 +257,7 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 	if !address.IsValid() {
 		u.access.Lock()
 		u.active++
+		u.markConnectedLocked(now)
 		u.access.Unlock()
 		var closed atomic.Bool
 		return u.ctx, func() {
@@ -216,6 +266,7 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 			}
 			u.access.Lock()
 			u.active--
+			u.markDisconnectedLocked(time.Now())
 			u.access.Unlock()
 		}, nil
 	}
@@ -236,6 +287,7 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 			u.evictToCapacityLocked(limit-1, now, constant.DefaultIPLimitCooldown, address)
 		} else if len(u.ips) >= maxTrackedIPs {
 			u.active++
+			u.markConnectedLocked(now)
 			u.access.Unlock()
 			var closed atomic.Bool
 			return u.ctx, func() {
@@ -244,6 +296,7 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 				}
 				u.access.Lock()
 				u.active--
+				u.markDisconnectedLocked(time.Now())
 				u.access.Unlock()
 			}, nil
 		}
@@ -260,6 +313,7 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 	activity.active++
 	activity.lastSeen = now
 	u.active++
+	u.markConnectedLocked(now)
 	ipCtx := activity.scope.ctx
 	u.access.Unlock()
 
@@ -268,10 +322,12 @@ func (u *userState) openAt(address netip.Addr, now time.Time) (context.Context, 
 		if closed.Swap(true) {
 			return
 		}
+		now := time.Now()
 		u.access.Lock()
 		activity.active--
-		activity.lastSeen = time.Now()
+		activity.lastSeen = now
 		u.active--
+		u.markDisconnectedLocked(now)
 		u.access.Unlock()
 	}, nil
 }
@@ -339,11 +395,12 @@ func (u *userState) activeConnections() int {
 // userTable maps panel user IDs to their state. Lookups are lock-free; updates
 // come only from the pull loop.
 type userTable struct {
-	ctx         context.Context
-	logger      logger.Logger
-	current     atomic.Pointer[map[int]*userState]
-	makeDialer  func(userID, epoch int) N.Dialer
-	dialerDirty atomic.Bool
+	ctx           context.Context
+	logger        logger.Logger
+	current       atomic.Pointer[map[int]*userState]
+	makeDialer    func(userID, epoch int) N.Dialer
+	ipv6IdleReset time.Duration
+	dialerDirty   atomic.Bool
 
 	access sync.Mutex
 	// retired users are no longer served but may still have unreported
@@ -382,6 +439,7 @@ func (t *userTable) update(users []adapter.User, nodeSpeedLimit uint64) {
 		state := previous[user.ID]
 		if state == nil {
 			state = newUserState(t.ctx, user.ID)
+			state.ipv6IdleReset = t.ipv6IdleReset
 			if t.makeDialer != nil {
 				if d := t.makeDialer(user.ID, user.IPv6Epoch); d != nil {
 					state.ipv6Epoch = user.IPv6Epoch

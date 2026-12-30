@@ -164,8 +164,40 @@ func TestParseUserIPv6OptionsValidation(t *testing.T) {
 	if cfg.key != base.Key {
 		t.Fatalf("expected key %q, got %q", base.Key, cfg.key)
 	}
+	if cfg.assignDelay != 3*time.Minute {
+		t.Fatalf("expected default assignDelay 3m, got %v", cfg.assignDelay)
+	}
+	if cfg.idleReset != 30*time.Minute {
+		t.Fatalf("expected default idleReset 30m, got %v", cfg.idleReset)
+	}
 	if !cfg.healthCheck.enabled || cfg.healthCheck.interval != 30*time.Minute || cfg.healthCheck.timeout != 15*time.Second || cfg.healthCheck.failureThreshold != 2 || len(cfg.healthCheck.targets) != 2 {
 		t.Fatalf("unexpected default healthCheck config: %+v", cfg.healthCheck)
+	}
+
+	// assign_delay and idle_reset: explicit zero disables; custom positive is respected; negative is rejected.
+	zeroDelay := badoption.Duration(0)
+	optsZeroDelay := valid
+	optsZeroDelay.UserIPv6 = &option.UserIPv6Options{Enabled: true, Prefix: "2a13:edc0:1:7:8000::/65", AssignDelay: &zeroDelay, IdleReset: &zeroDelay}
+	if cfgZero, err := parseUserIPv6Options(optsZeroDelay); err != nil || cfgZero.assignDelay != 0 || cfgZero.idleReset != 0 {
+		t.Fatalf("expected assignDelay=0 idleReset=0, got %+v, %v", cfgZero, err)
+	}
+	customDelay := badoption.Duration(5 * time.Minute)
+	customIdle := badoption.Duration(30 * time.Minute)
+	optsCustomDelay := valid
+	optsCustomDelay.UserIPv6 = &option.UserIPv6Options{Enabled: true, Prefix: "2a13:edc0:1:7:8000::/65", AssignDelay: &customDelay, IdleReset: &customIdle}
+	if cfgCustom, err := parseUserIPv6Options(optsCustomDelay); err != nil || cfgCustom.assignDelay != 5*time.Minute || cfgCustom.idleReset != 30*time.Minute {
+		t.Fatalf("expected assignDelay=5m idleReset=30m, got %+v, %v", cfgCustom, err)
+	}
+	negDelay := badoption.Duration(-time.Second)
+	optsNegDelay := valid
+	optsNegDelay.UserIPv6 = &option.UserIPv6Options{Enabled: true, Prefix: "2a13:edc0:1:7:8000::/65", AssignDelay: &negDelay}
+	if _, err := parseUserIPv6Options(optsNegDelay); err == nil {
+		t.Fatalf("expected error for negative assign_delay")
+	}
+	optsNegIdle := valid
+	optsNegIdle.UserIPv6 = &option.UserIPv6Options{Enabled: true, Prefix: "2a13:edc0:1:7:8000::/65", IdleReset: &negDelay}
+	if _, err := parseUserIPv6Options(optsNegIdle); err == nil {
+		t.Fatalf("expected error for negative idle_reset")
 	}
 
 	// Health check validation cases.
@@ -295,7 +327,8 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 		t.Fatalf("expected dialerForUser to fall back to shared dialer")
 	}
 
-	// Enabled: each user gets a distinct dialer wrapped with privateFilterDialer.
+	// Enabled with default assign_delay (3m): new user gets main dialer before
+	// accumulating 3m connected time, and switches to dedicated dialer afterward.
 	enabledSrv, err := NewServer(ctx, logger, nopReporter, option.ServerOptions{
 		URL: "https://panel.example.com",
 		Key: "node-key",
@@ -320,6 +353,13 @@ func TestServerUserIPv6Dialers(t *testing.T) {
 	}
 	d10 := u10.getDialer()
 	d20 := u20.getDialer()
+	if enabledSrv.dialerForUser(u10) != enabledSrv.dialer {
+		t.Fatalf("expected dialerForUser to return main dialer before assign_delay elapses")
+	}
+	u10.ipv6Eligible.Store(true)
+	if enabledSrv.dialerForUser(u10) != d10 {
+		t.Fatalf("expected dialerForUser to return user dialer after assign_delay elapses")
+	}
 	if d10 == enabledSrv.dialer || d10 == d20 {
 		t.Fatalf("expected distinct per-user dialer instances")
 	}
@@ -644,5 +684,111 @@ func TestUserIPv6MonitorNotifications(t *testing.T) {
 	defer mu.Unlock()
 	if len(postEvents) != 1 || postEvents[0]["event"] != "user_ipv6_fallback" || postEvents[0]["prefix"] != "2a13:edc0:1:7:8000::/65" {
 		t.Fatalf("unexpected POST notifications: %+v", postEvents)
+	}
+}
+
+func TestUserIPv6AssignDelayAccumulatesActiveTime(t *testing.T) {
+	ctx := context.Background()
+	u := newUserState(ctx, 7)
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	delay := 3 * time.Minute
+
+	// Short connectivity test (2s) does not qualify, even after long idle gaps.
+	u.access.Lock()
+	u.active = 1
+	u.markConnectedLocked(t0)
+	u.active = 0
+	u.markDisconnectedLocked(t0.Add(2 * time.Second))
+	u.access.Unlock()
+
+	if u.hasUserIPv6DelayElapsed(delay, t0.Add(10*time.Minute)) {
+		t.Fatalf("expected 2s test + 10m idle not to qualify for dedicated IPv6")
+	}
+
+	// Second 2s test at +10m only brings total active time to 4s.
+	u.access.Lock()
+	u.active = 1
+	u.markConnectedLocked(t0.Add(10 * time.Minute))
+	u.active = 0
+	u.markDisconnectedLocked(t0.Add(10*time.Minute + 2*time.Second))
+	u.access.Unlock()
+
+	if got := u.connectedDuration(t0.Add(20 * time.Minute)); got != 4*time.Second {
+		t.Fatalf("connectedDuration = %v, want 4s", got)
+	}
+	if u.hasUserIPv6DelayElapsed(delay, t0.Add(20*time.Minute)) {
+		t.Fatalf("expected 4s total active time not to qualify")
+	}
+
+	// Sustained connection crosses 3m threshold (4s + 2m56s = 3m).
+	tStart := t0.Add(20 * time.Minute)
+	u.access.Lock()
+	u.active = 1
+	u.markConnectedLocked(tStart)
+	u.access.Unlock()
+
+	if u.hasUserIPv6DelayElapsed(delay, tStart.Add(2*time.Minute+55*time.Second)) {
+		t.Fatalf("expected 2m59s total active time not to qualify yet")
+	}
+	if !u.hasUserIPv6DelayElapsed(delay, tStart.Add(2*time.Minute+56*time.Second)) {
+		t.Fatalf("expected 3m0s total active time to qualify")
+	}
+
+	// Once eligible, stays eligible across short disconnects (< idle_reset=30m),
+	// and resets after being idle >= 30m.
+	u.ipv6IdleReset = 30 * time.Minute
+	tDisc := tStart.Add(3 * time.Minute)
+	u.access.Lock()
+	u.active = 0
+	u.markDisconnectedLocked(tDisc)
+	u.access.Unlock()
+
+	tShortReturn := tDisc.Add(15 * time.Minute)
+	u.access.Lock()
+	u.active = 1
+	u.markConnectedLocked(tShortReturn)
+	u.access.Unlock()
+	if !u.hasUserIPv6DelayElapsed(delay, tShortReturn) {
+		t.Fatalf("expected user returning within idle_reset (15m < 30m) to stay eligible")
+	}
+
+	u.access.Lock()
+	u.active = 0
+	u.markDisconnectedLocked(tShortReturn.Add(5 * time.Second))
+	u.access.Unlock()
+
+	tLongReturn := tShortReturn.Add(31 * time.Minute)
+	u.access.Lock()
+	u.active = 1
+	u.markConnectedLocked(tLongReturn)
+	u.access.Unlock()
+	if u.hasUserIPv6DelayElapsed(delay, tLongReturn) {
+		t.Fatalf("expected eligibility to reset after idle >= 30m")
+	}
+
+	// With idle_reset=0, eligibility never resets even after 24h idle.
+	uPerm := newUserState(ctx, 9)
+	uPerm.ipv6IdleReset = 0
+	uPerm.access.Lock()
+	uPerm.active = 1
+	uPerm.markConnectedLocked(t0)
+	uPerm.active = 0
+	uPerm.markDisconnectedLocked(t0.Add(3 * time.Minute))
+	uPerm.access.Unlock()
+	if !uPerm.hasUserIPv6DelayElapsed(delay, t0.Add(24*time.Hour)) {
+		t.Fatalf("expected eligible user with idle_reset=0 to stay eligible after 24h")
+	}
+	uPerm.access.Lock()
+	uPerm.active = 1
+	uPerm.markConnectedLocked(t0.Add(24 * time.Hour))
+	uPerm.access.Unlock()
+	if !uPerm.hasUserIPv6DelayElapsed(delay, t0.Add(24*time.Hour)) {
+		t.Fatalf("expected idle_reset=0 not to clear eligibility on reconnect after 24h")
+	}
+
+	// Zero delay always qualifies immediately.
+	fresh := newUserState(ctx, 8)
+	if !fresh.hasUserIPv6DelayElapsed(0, t0) {
+		t.Fatalf("expected assign_delay=0 to qualify immediately")
 	}
 }
